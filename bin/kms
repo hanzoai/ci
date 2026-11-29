@@ -79,7 +79,7 @@ ask() {
 
 token=${HANZO_API_TOKEN:-}
 if [ -z "$token" ] && [ -n "$run" ]; then
-  id=$(ask "ID token" "$run&audience=https://hanzo.id" -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+  id=$(ask "ID token" "$run&audience=https://hanzo.ai" -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
     | jq -r '.value // empty' 2>/dev/null) || id=
   if [ -n "$id" ]; then
     # STDERR, like every other line this script writes that is not the value.

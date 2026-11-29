@@ -925,7 +925,7 @@ jobs:
             esac
           }
           # THE RUN IS THE CREDENTIAL. On GitHub the job asks for its own Actions ID
-          # token, audience https://hanzo.id, and IAM exchanges it (RFC 7523) for
+          # token, audience https://hanzo.ai, and IAM exchanges it (RFC 7523) for
           # the CI application this repository's account speaks for — cloud's
           # IAM_REPOSITORIES, pinned to the account id. Nothing is stored in the
           # repository or its org. The caller grants `id-token: write`; a caller
@@ -936,7 +936,7 @@ jobs:
           TOKEN="" CRED=""
           if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
             ID=$(curl -s --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://hanzo.id" | jq -r '.value // empty')
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://hanzo.ai" | jq -r '.value // empty')
             if [ -n "$ID" ]; then
               echo "::add-mask::$ID"
               TOKEN=$(kms "$KMS_ENDPOINT/v1/iam/oauth/token" \

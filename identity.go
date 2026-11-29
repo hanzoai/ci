@@ -37,7 +37,7 @@ func workloadAssertion() string {
 }
 
 func workloadIssuer() string {
-	return strings.TrimRight(env("HANZO_IAM_URL", "https://hanzo.id"), "/")
+	return strings.TrimRight(env("HANZO_IAM_URL", "https://hanzo.ai"), "/")
 }
 
 // identity renews the bearer on demand. One value serves every poller.

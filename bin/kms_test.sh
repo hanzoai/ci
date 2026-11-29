@@ -75,7 +75,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$url" in
-  *audience=*) body='{"value":"id.token.value"}' ;;
+  *'audience=https://hanzo.ai') body='{"value":"id.token.value"}' ;;
   */v1/iam/oauth/token) body='{"access_token":"iam-bearer"}' ;;
   */v1/kms/secrets/NAME*) body='{"value":"sk-test-0123456789abcdef"}' ;;
   *) body='{}'; printf '%s' "$body" > "$out"; printf 404; exit 0 ;;
