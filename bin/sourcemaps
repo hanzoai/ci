@@ -9,7 +9,12 @@
 # `/post`). Every `*.js.map` / `*.mjs.map` / `*.cjs.map` whose script is beside it
 # is uploaded to PUT $HANZO_API/v1/event/sourcemaps under the release the bundle was
 # stamped with, keyed by the path that script is served at — the same path a
-# browser's stack frame names. Cloud maps that release's error frames back to the
+# browser's stack frame names. A script names its map in its closing
+# `sourceMappingURL` comment, and that comment is what pairs them: Turbopack
+# (Next.js 16) hashes a map apart from its script (`1fkx….js` names
+# `2tyw….js.map`), so a map with no script of its own name is still uploaded for
+# the script that names it. A map that no script names falls back to the script
+# beside it with its name minus `.map`. Cloud maps that release's error frames back to the
 # original source when it ingests them, before it groups them, so one fault keeps
 # one issue across deploys.
 #
@@ -36,7 +41,9 @@ base=${2:-/}
 [ -d "$dir" ] || { echo "::error::sourcemaps: $dir is not a directory" >&2; exit 1; }
 case "$base" in /*) ;; *) echo "::error::sourcemaps: base '$base' must start with /" >&2; exit 1 ;; esac
 base=${base%/}
-dir=${dir%/}
+# Physical and absolute, so a script's comment resolves to the same path `find`
+# prints for its map.
+dir=$(cd "$dir" && pwd -P)
 api=${HANZO_API:-https://api.hanzo.ai}
 release=${HANZO_RELEASE:-${GITHUB_SHA:-}}
 plan=${SOURCEMAPS_PLAN:-}
@@ -60,9 +67,28 @@ elif [ -z "$plan" ] && [ -z "${HANZO_API_TOKEN:-}" ]; then
 fi
 
 sent=0 failed=0 skipped=0
-out=$(mktemp); trap 'rm -f "$out"' EXIT
+out=$(mktemp); pairs=$(mktemp); trap 'rm -f "$out" "$pairs"' EXIT
+
+# Pair each map with the script whose closing comment names it: map<TAB>script<TAB>url.
+while IFS= read -r -d '' js; do
+  url=$(perl -0777 -ne 'print $1 if m{//[#@] sourceMappingURL=(\S+)[ \t]*\n?\z}' "$js")
+  case "$url" in ''|data:*|*://*|/*) continue ;; esac
+  rel=${url%%[?#]*}
+  m="$(dirname "$js")/$rel"
+  [ -f "$m" ] || continue
+  m="$(cd "$(dirname "$m")" && pwd -P)/$(basename "$m")"
+  printf '%s\t%s\t%s\n' "$m" "$js" "$url" >> "$pairs"
+done < <(find "$dir" -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' \) -print0)
+
 for m in "${maps[@]}"; do
-  gen=${m%.map}
+  pair=$(awk -F'\t' -v m="$m" '$1 == m { print $2 "\t" $3; exit }' "$pairs")
+  if [ -n "$pair" ]; then
+    gen=${pair%%$'\t'*}
+    name=${pair#*$'\t'}
+  else
+    gen=${m%.map}
+    name=$(basename "$m")
+  fi
   case "$gen" in
     *.js|*.mjs|*.cjs)
       if [ "$upload" = 1 ] && [ -f "$gen" ]; then
@@ -91,7 +117,6 @@ for m in "${maps[@]}"; do
   # The comment that names the map goes with it. It is the file's last line in
   # every bundler's output, so dropping it moves no position a map describes.
   if [ -f "$gen" ]; then
-    name=$(basename "$m")
     case "$gen" in
       *.js|*.mjs|*.cjs) NAME="$name" perl -0777 -pi -e 's{\n?//[#@] sourceMappingURL=\Q$ENV{NAME}\E[ \t]*\n?\z}{\n}' "$gen" ;;
       *.css) NAME="$name" perl -0777 -pi -e 's{\n?/\*[#@] sourceMappingURL=\Q$ENV{NAME}\E[ \t]*\*/[ \t]*\n?\z}{\n}' "$gen" ;;

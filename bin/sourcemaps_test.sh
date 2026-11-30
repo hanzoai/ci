@@ -51,6 +51,25 @@ got=$(SOURCEMAPS_PLAN=1 HANZO_RELEASE=abc123 HANZO_API=https://api.test bash "$B
 t "a base path prefixes the served path" \
   "$(grep -c 'file=%2Fpost%2Fassets%2Findex-3f9a.js ' <<<"$got")" 1
 
+# Turbopack (Next.js 16) hashes a map apart from its script: the script names
+# its map in its closing comment, and that pairs them.
+T2="$T/turbo"; rm -rf "$T2"; mkdir -p "$T2/_next/static/chunks"
+printf 'a()\n//# sourceMappingURL=2tyw3zy_aj4f1.js.map\n' > "$T2/_next/static/chunks/1fkx-hc3j4qxs.js"
+printf '{"version":3}' > "$T2/_next/static/chunks/2tyw3zy_aj4f1.js.map"
+printf 'b()\n//# sourceMappingURL=../maps/0q9z.js.map?v=1' > "$T2/_next/static/chunks/0abc.js"
+mkdir -p "$T2/_next/static/maps"; printf '{"version":3}' > "$T2/_next/static/maps/0q9z.js.map"
+got=$(SOURCEMAPS_PLAN=1 HANZO_RELEASE=abc123 HANZO_API=https://api.test bash "$BIN" "$T2" /assets 2>&1)
+puts=$(grep '^PUT ' <<<"$got" | sort)
+t "a map hashed apart from its script goes up" "$(wc -l <<<"$puts" | tr -d ' ')" 2
+t "it is addressed by the script that names it" \
+  "$(grep -c 'file=%2Fassets%2F_next%2Fstatic%2Fchunks%2F1fkx-hc3j4qxs.js <- _next/static/chunks/2tyw3zy_aj4f1.js.map' <<<"$puts")" 1
+t "a relative map path with a query pairs too" \
+  "$(grep -c 'file=%2Fassets%2F_next%2Fstatic%2Fchunks%2F0abc.js <- _next/static/maps/0q9z.js.map' <<<"$puts")" 1
+t "the summary counts none as not uploaded" "$(grep -c '2 uploaded, 0 failed, 0 not uploaded, 2 removed' <<<"$got")" 1
+t "every turbopack map leaves the export" "$(maps_left "$T2")" 0
+t "the hashed-apart comment is dropped" "$(cat "$T2/_next/static/chunks/1fkx-hc3j4qxs.js")" "a()"
+t "the relative comment is dropped" "$(cat "$T2/_next/static/chunks/0abc.js")" "b()"
+
 # No release: nothing goes up, and still nothing is left behind.
 mkexport "$E"
 got=$(SOURCEMAPS_PLAN=1 HANZO_RELEASE= GITHUB_SHA= bash "$BIN" "$E" 2>&1)
