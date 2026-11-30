@@ -515,7 +515,8 @@ the bundle can stamp it on every error it reports (`@hanzo/event` reads
 as its `release`). After the build and
 before the smoke check, [`bin/sourcemaps`](bin/sourcemaps) uploads every script's
 `.map` to cloud (`PUT /v1/event/sourcemaps`, keyed by that release and the path
-the script is served at), then removes every `.map` from the export and drops
+the script is served at; a script is paired with the map its `sourceMappingURL`
+comment names, so Turbopack maps hashed apart from their scripts go up too), then removes every `.map` from the export and drops
 the `sourceMappingURL` comment that named it. Cloud maps that release's error
 frames back to the original file and line when it ingests them, before it
 groups them, so one fault keeps one issue across deploys; the maps are kept in
