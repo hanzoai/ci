@@ -1,0 +1,77 @@
+# Hanzo Perf Gate — reusable Wave 4 fleet performance & stability regression
+# gate workflow.
+#
+# Caller (.github/workflows/perf-gate.yml in any repo):
+#
+#   name: Perf Gate
+#   on:
+#     push: { branches: [main] }
+#     pull_request:
+#     workflow_dispatch:
+#   jobs:
+#     perf-gate:
+#       uses: hanzoai/ci/.github/workflows/perf-gate.yml@v2
+#       with:
+#         command: bash scripts/perf-gate.sh --out perf-gate-receipt.json
+#         receipt: perf-gate-receipt.json
+#
+# Every input is `type: string` with a default so Hanzo Git never substitutes a
+# zero boolean/number, and fork PRs are isolated on `ephemeral-linux-amd64` with
+# `HANZO_CI_TRUSTED == 'false'`.
+name: Hanzo Perf Gate
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: Command to run the repo's performance & stability regression suite.
+        type: string
+        default: bash scripts/perf-gate.sh --out perf-gate-receipt.json
+      receipt:
+        description: Path to the JSON receipt produced by command (validated by bin/perfgate).
+        type: string
+        default: perf-gate-receipt.json
+      thresholds:
+        description: Optional JSON object overriding baseline thresholds (defaults to Wave 4 budgets).
+        type: string
+        default: ''
+      runner:
+        description: Runner label for trusted jobs.
+        type: string
+        default: linux-amd64
+
+jobs:
+  perf-gate:
+    runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || inputs.runner }}
+    timeout-minutes: 25
+    env:
+      HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout hanzoai/ci tools
+        uses: actions/checkout@v4
+        with:
+          repository: hanzoai/ci
+          path: .hanzo-ci-tools
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run performance & stability regression gate
+        env:
+          GATE_CMD: ${{ inputs.command }}
+          GATE_RECEIPT: ${{ inputs.receipt }}
+          PERFGATE_THRESHOLDS: ${{ inputs.thresholds }}
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          bash -c "$GATE_CMD"
+          bash .hanzo-ci-tools/bin/perfgate check "$GATE_RECEIPT"

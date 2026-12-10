@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# bin/perfgate — Reusable Hanzo Factory / CI performance & stability regression gate.
+#
+# Validates or executes a repo's performance regression suite and enforces the
+# Wave 4 baseline thresholds fail-closed:
+#   - idle_cpu_millicores       <= 100   (<=100m idle CPU budget)
+#   - idle_pg_conns             <= 32    (<=32 idle PG connections)
+#   - full_tenant_polling_scans <= 0     (0 full-tenant polling scans)
+#   - local_health_p95_ms       <= 10    (<=10ms local /v1/health p95)
+#
+# Modes:
+#   bin/perfgate check [--thresholds <json>] <receipt.json>
+#     Validate an existing hanzo.perf-gate.v1 JSON receipt against thresholds.
+#
+#   bin/perfgate run [--out <receipt.json>] [--thresholds <json>] -- <cmd...>
+#     Run <cmd...>, collect either a JSON receipt on stdout or PERF_METRIC JSON
+#     lines from stdout/stderr, verify all baseline thresholds, emit a canonical
+#     hanzo.perf-gate.v1 receipt, and exit non-zero on any failure or breach.
+#
+# Any missing required metric, failed suite, malformed JSON, or threshold breach
+# fails closed (exit 1).
+set -euo pipefail
+
+usage() {
+	sed -n '2,23p' "$0"
+}
+
+if [ $# -lt 1 ]; then
+	usage >&2
+	exit 2
+fi
+
+MODE="$1"
+shift
+
+case "$MODE" in
+-h | --help)
+	usage
+	exit 0
+	;;
+check | run) ;;
+*)
+	echo "perfgate: unknown subcommand: $MODE (want check or run)" >&2
+	exit 2
+	;;
+esac
+
+THRESHOLDS_JSON="${PERFGATE_THRESHOLDS:-}"
+OUT_PATH="${PERFGATE_RECEIPT:-}"
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--thresholds)
+		THRESHOLDS_JSON="${2:?--thresholds requires a JSON object}"
+		shift 2
+		;;
+	--thresholds=*)
+		THRESHOLDS_JSON="${1#--thresholds=}"
+		shift
+		;;
+	--out)
+		OUT_PATH="${2:?--out requires a path}"
+		shift 2
+		;;
+	--out=*)
+		OUT_PATH="${1#--out=}"
+		shift
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		echo "perfgate: unknown option: $1" >&2
+		exit 2
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [ "$MODE" = "check" ]; then
+	RECEIPT_IN="${1:?perfgate check requires <receipt.json>}"
+	if [ ! -f "$RECEIPT_IN" ]; then
+		echo "::error::perfgate: receipt file not found: $RECEIPT_IN" >&2
+		exit 1
+	fi
+	exec python3 - "$RECEIPT_IN" "$THRESHOLDS_JSON" <<'PY'
+import json, os, sys
+
+receipt_path, thresholds_raw = sys.argv[1], sys.argv[2]
+
+DEFAULT_THRESHOLDS = {
+    "idle_cpu_millicores":       {"max": 100.0, "unit": "m"},
+    "idle_pg_conns":             {"max": 32.0,  "unit": "conns"},
+    "full_tenant_polling_scans": {"max": 0.0,   "unit": "scans"},
+    "local_health_p95_ms":       {"max": 10.0,  "unit": "ms"},
+}
+
+thresholds = {k: dict(v) for k, v in DEFAULT_THRESHOLDS.items()}
+if thresholds_raw.strip():
+    try:
+        overrides = json.loads(thresholds_raw)
+    except json.JSONDecodeError as e:
+        print(f"::error::perfgate: invalid --thresholds JSON: {e}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(overrides, dict):
+        print("::error::perfgate: --thresholds must be a JSON object", file=sys.stderr)
+        sys.exit(2)
+    for k, v in overrides.items():
+        if isinstance(v, (int, float)):
+            thresholds[k] = {"max": float(v), "unit": thresholds.get(k, {}).get("unit", "")}
+        elif isinstance(v, dict) and "max" in v:
+            thresholds[k] = {"max": float(v["max"]), "unit": str(v.get("unit", thresholds.get(k, {}).get("unit", "")))}
+        else:
+            print(f"::error::perfgate: invalid threshold spec for {k!r}", file=sys.stderr)
+            sys.exit(2)
+
+try:
+    with open(receipt_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as e:
+    print(f"::error::perfgate: malformed receipt JSON in {receipt_path}: {e}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    print(f"::error::perfgate: receipt root must be a JSON object, got {type(data).__name__}", file=sys.stderr)
+    sys.exit(1)
+
+errors = []
+if data.get("schema") != "hanzo.perf-gate.v1":
+    errors.append(f"unexpected schema {data.get('schema')!r}, want 'hanzo.perf-gate.v1'")
+
+suites = data.get("suites")
+if not isinstance(suites, list) or len(suites) == 0:
+    errors.append("receipt carries no suites — refusing to pass over nothing")
+else:
+    for s in suites:
+        if not isinstance(s, dict):
+            errors.append("malformed suite entry in receipt")
+            continue
+        if s.get("status") != "pass":
+            errors.append(f"suite {s.get('name', '<unnamed>')} failed (status={s.get('status')!r}, exit={s.get('exit_code')})")
+
+if data.get("passed") is not True:
+    errors.append(f"receipt passed={data.get('passed')!r}, want true")
+
+# Collect observed metric values from either `thresholds.<k>.observed` or `metrics[]`.
+observed = {}
+raw_thresholds = data.get("thresholds")
+if isinstance(raw_thresholds, dict):
+    for k, v in raw_thresholds.items():
+        if isinstance(v, dict) and v.get("observed") is not None:
+            try:
+                observed[k] = float(v["observed"])
+            except (TypeError, ValueError):
+                pass
+raw_metrics = data.get("metrics")
+if isinstance(raw_metrics, list):
+    for m in raw_metrics:
+        if isinstance(m, dict) and isinstance(m.get("metric"), str) and m.get("value") is not None:
+            try:
+                observed[m["metric"]] = float(m["value"])
+            except (TypeError, ValueError):
+                pass
+
+for name, spec in thresholds.items():
+    max_val = spec["max"]
+    unit = spec["unit"]
+    if name not in observed:
+        errors.append(f"missing required metric {name!r} (budget <= {max_val}{unit})")
+        continue
+    val = observed[name]
+    if val > max_val:
+        errors.append(f"metric {name}={val}{unit} exceeds budget <= {max_val}{unit}")
+
+summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+if summary:
+    with open(summary, "a", encoding="utf-8") as sf:
+        sf.write("### Hanzo CI Perf Gate Verification\n\n")
+        sf.write(f"- **Receipt:** `{receipt_path}`\n")
+        sf.write(f"- **Verdict:** {'PASS' if not errors else 'FAIL'}\n\n")
+        sf.write("| Metric | Observed | Budget | Verdict |\n|---|---:|---:|---|\n")
+        for name, spec in thresholds.items():
+            u = spec["unit"]
+            if name not in observed:
+                sf.write(f"| `{name}` | MISSING | <= {spec['max']}{u} | FAIL |\n")
+            else:
+                v = observed[name]
+                sf.write(f"| `{name}` | {v}{u} | <= {spec['max']}{u} | {'PASS' if v <= spec['max'] else 'FAIL'} |\n")
+
+if errors:
+    for err in errors:
+        print(f"::error::perfgate: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"OK: perfgate verified {len(suites)} suite(s) and {len(thresholds)} baseline threshold(s)")
+PY
+fi
+
+# MODE == run
+if [ $# -lt 1 ]; then
+	echo "perfgate run: missing command after --" >&2
+	exit 2
+fi
+
+TMPDIR_PG="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_PG"' EXIT
+
+STDOUT_LOG="$TMPDIR_PG/stdout.log"
+STDERR_LOG="$TMPDIR_PG/stderr.log"
+RECEIPT_OUT="$TMPDIR_PG/receipt.json"
+
+start_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+set +e
+"$@" >"$STDOUT_LOG" 2>"$STDERR_LOG"
+CMD_RC=$?
+set -e
+end_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
+dur_ms=$((end_ms - start_ms))
+
+COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+
+# If the command emitted a valid hanzo.perf-gate.v1 JSON receipt on stdout, use it
+# directly; otherwise synthesize one from PERF_METRIC lines in stdout+stderr.
+python3 - "$STDOUT_LOG" "$STDERR_LOG" "$CMD_RC" "$dur_ms" "$COMMIT_SHA" "$RECEIPT_OUT" <<'PY'
+import datetime, json, re, sys
+
+stdout_path, stderr_path, rc, dur_ms, commit_sha, out_path = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
+)
+
+stdout_text = open(stdout_path, "r", encoding="utf-8", errors="replace").read()
+stderr_text = open(stderr_path, "r", encoding="utf-8", errors="replace").read()
+
+try:
+    parsed = json.loads(stdout_text)
+    if isinstance(parsed, dict) and parsed.get("schema") == "hanzo.perf-gate.v1":
+        if rc != 0:
+            parsed["passed"] = False
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(parsed, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        sys.exit(0)
+except json.JSONDecodeError:
+    pass
+
+pat = re.compile(r'PERF_METRIC\s+(\{.*\})')
+metrics = []
+for line in (stdout_text + "\n" + stderr_text).splitlines():
+    m = pat.search(line)
+    if not m:
+        continue
+    try:
+        obj = json.loads(m.group(1))
+        if isinstance(obj, dict):
+            metrics.append(obj)
+    except json.JSONDecodeError:
+        continue
+
+receipt = {
+    "schema": "hanzo.perf-gate.v1",
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "commit": commit_sha,
+    "race_enabled": True,
+    "passed": rc == 0,
+    "suites": [
+        {
+            "name": "command",
+            "status": "pass" if rc == 0 else "fail",
+            "exit_code": rc,
+            "duration_ms": dur_ms,
+        }
+    ],
+    "metrics": metrics,
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(receipt, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+PY
+
+if [ -n "$OUT_PATH" ]; then
+	mkdir -p "$(dirname "$OUT_PATH")"
+	cp "$RECEIPT_OUT" "$OUT_PATH"
+fi
+
+if [ -s "$STDERR_LOG" ]; then
+	cat "$STDERR_LOG" >&2
+fi
+
+if [ -n "$THRESHOLDS_JSON" ]; then
+	bash "$0" check --thresholds "$THRESHOLDS_JSON" "$RECEIPT_OUT"
+else
+	bash "$0" check "$RECEIPT_OUT"
+fi

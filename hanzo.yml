@@ -645,9 +645,16 @@ test:
     # engineering reason ("Rotate the signing key into KMS") passes clean.
     # Offline and deterministic: git repos in temp dirs, no network.
     run: bash bin/narrative_test.sh
+  - name: perfgate
+    # bin/perfgate enforces Wave 4 fleet performance & stability regression
+    # thresholds fail-closed (<=100m idle CPU, <=32 idle PG conns, 0 full-tenant
+    # polling, <=10ms local health p95) on machine-readable JSON receipts and
+    # PERF_METRIC command streams. Offline and deterministic.
+    run: bash bin/perfgate_test.sh
 
 # No `deploy:` key exists any more — for any repo. A build ends at a published
 # image; what RUNS is a reviewed pin in hanzo/universe, which cd.hanzo.ai reads.
 # A pipeline that both builds and rolls itself out can put an unreviewed image
 # on a public host, and cd's selfHeal would undo a direct patch anyway.
+
 
