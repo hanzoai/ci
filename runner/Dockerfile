@@ -53,7 +53,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # lookup, so carrying the packages here makes all of them no-ops.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget git jq unzip zip xz-utils gnupg \
-      build-essential pkg-config libssl-dev libclang-dev \
+      build-essential clang lld pkg-config libssl-dev libclang-dev \
       openjdk-21-jdk-headless \
       python3 python3-pip python3-venv \
       openssh-client rsync sudo tini procps zstd zsh \
@@ -146,6 +146,27 @@ RUN set -eux; \
       | tar -xz -C /usr/local/bin crane; \
     crane version
 
+# zccache (hanzoai/zccache fork of forge-ci/zccache 1.15.29 with daemon spawn/ioprio fixes)
+# + lld fast linker defaults so every Rust build in factory.hanzo.ai shares cached artifacts
+# across workspaces with bounded disk usage and zero incremental bloat.
+ARG ZCCACHE_VERSION=v1.15.29-hanzo.1
+ARG ZCCACHE_SHA256_AMD64=4ec8c787c075bbadf2dd0d1852bfffd3b1ae9c5a7cf822d2fae935469783a78e
+ARG ZCCACHE_SHA256_ARM64=a8b223a541de0a733678f731303d41bfd479cb49db432bae4e59034baf032df9
+RUN set -eux; \
+    g="$(dpkg --print-architecture)"; \
+    case "$g" in amd64) sum="$ZCCACHE_SHA256_AMD64" ;; arm64) sum="$ZCCACHE_SHA256_ARM64" ;; *) exit 1 ;; esac; \
+    curl -fsSL -o /tmp/zccache.tgz "https://github.com/hanzoai/zccache/releases/download/${ZCCACHE_VERSION}/zccache-${ZCCACHE_VERSION}-linux-${g}.tar.gz"; \
+    echo "$sum  /tmp/zccache.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/zccache.tgz -C /usr/local/bin zccache; \
+    chmod 0755 /usr/local/bin/zccache; rm -f /tmp/zccache.tgz; \
+    zccache --version
+
+ENV RUSTC_WRAPPER=/usr/local/bin/zccache \
+    ZCCACHE_PATH_REMAP=auto \
+    ZCCACHE_CACHE_SIZE_BYTES=16106127360 \
+    ZCCACHE_MODE=auto \
+    CARGO_INCREMENTAL=0
+
 # bun, system-wide: the JS repos install with it, and a per-job setup action
 # cannot put a binary on the PATH of a step that runs in the same guest.
 ARG BUN_VERSION=1.3.9
@@ -206,6 +227,9 @@ RUN useradd -m -u 1001 -s /bin/bash runner \
  && mkdir -p /data "$RUNNER_TOOL_CACHE" /home/runner/.cache/act \
  && ln -s "$RUNNER_TOOL_CACHE" /home/runner/.cache/act/tool_cache \
  && chown -R runner:runner /data "$RUNNER_TOOL_CACHE" "$COREPACK_HOME" /home/runner/.cache
+
+RUN mkdir -p /home/runner/.cargo && printf '[build]\nrustc-wrapper = "/usr/local/bin/zccache"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n\n[target.aarch64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n' > /home/runner/.cargo/config.toml \
+ && chown -R runner:runner /home/runner/.cargo
 
 USER runner
 WORKDIR /data
