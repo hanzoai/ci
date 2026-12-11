@@ -180,7 +180,7 @@ func RunSoak(ctx context.Context, cfg SoakConfig) (*SoakReceipt, error) {
 			for k, v := range thresholds {
 				evalThresholds[k] = v
 			}
-			for k, v := range Wave4Thresholds() {
+			for k, v := range ExtendedThresholds() {
 				if _, exists := evalThresholds[k]; !exists {
 					if _, present := out.Metrics[k]; present {
 						evalThresholds[k] = v
@@ -385,7 +385,7 @@ func finalizeSoakSummary(
 	receipt.CompletedAt = now.Format(time.RFC3339)
 	receipt.ActualSeconds = math.Round(now.Sub(started).Seconds()*1000) / 1000
 	summary := make(map[string]SoakMetricSummary, len(series))
-	known := Wave4Thresholds()
+	known := ExtendedThresholds()
 	for k, vals := range series {
 		if len(vals) == 0 {
 			continue

@@ -342,4 +342,144 @@ render_out="$tmp/rendered.md"
 out=$(bash "$PERFGATE" render --out "$render_out" "$soak_json" 2>&1)
 assert_rc "render produces Markdown from hanzo.perf-soak.v1 receipt" 0 "$?" "$out"
 
+# --- Section 7: Zero-Idle Profiles, First-Class Metrics & pprof Coverage ----
+write_zero_idle_receipt() {
+  local path=$1 commit=$2 idle_cpu_s=$3 iqps=$4 cold_ms=$5 wf_tp=$6 poll=$7 leaks=$8
+  cat >"$path" <<EOF
+{
+  "schema": "hanzo.perf-gate.v1",
+  "profile": "zero-idle",
+  "commit": "$commit",
+  "passed": true,
+  "suites": [
+    {"name": "zero_idle_budget", "status": "pass", "exit_code": 0, "duration_ms": 180}
+  ],
+  "goroutine_count": 180,
+  "goroutine_leaks": $leaks,
+  "block_contention_ms": 3.5,
+  "idle_query_rate_per_sec": $iqps,
+  "workflow_throughput_ops_sec": $wf_tp,
+  "cold_start_ms": $cold_ms,
+  "accelerator_utilization_pct": 85.0,
+  "per_app_incremental_cpu_mc": 20.0,
+  "per_app_incremental_mem_mb": 48.0,
+  "metrics": [
+    {"metric": "idle_cpu_millicores", "value": 18.0, "unit": "m"},
+    {"metric": "idle_cpu_sec_per_60s", "value": $idle_cpu_s, "unit": "s/60s"},
+    {"metric": "pg_total_conns", "value": 42, "unit": "conns"},
+    {"metric": "idle_pg_conns", "value": 16, "unit": "conns"},
+    {"metric": "tasks_idle_alloc_mb_per_60s", "value": 14.0, "unit": "MB/60s"},
+    {"metric": "full_tenant_polling_scans", "value": $poll, "unit": "scans"},
+    {"metric": "local_health_p95_ms", "value": 1.4, "unit": "ms"},
+    {"metric": "mutex_contention_delay_ms", "value": 0.0, "unit": "ms"}
+  ],
+  "profiles": [
+    {"kind": "cpu", "path": "profiles/cpu.pb.gz", "summary": "idle cpu"},
+    {"kind": "heap", "path": "profiles/heap.pb.gz", "summary": "heap"},
+    {"kind": "allocs", "path": "profiles/allocs.pb.gz", "summary": "allocs"},
+    {"kind": "goroutine", "path": "profiles/goroutine.pb.gz", "summary": "180 goroutines"},
+    {"kind": "mutex", "path": "profiles/mutex.pb.gz", "summary": "0ms"},
+    {"kind": "block", "path": "profiles/block.pb.gz", "summary": "3.5ms"}
+  ]
+}
+EOF
+}
+
+zi_van="$tmp/zi_van.json"
+write_zero_idle_receipt "$zi_van" "v1.0.0" 1.25 0.04 400 250 0 0
+out=$(bash "$PERFGATE" check --profile zero-idle --require-profiles all "$zi_van" 2>&1)
+assert_rc "zero-idle (VAN <=3s/60s) + all 6 pprof kinds passes" 0 "$?" "$out"
+
+out=$(bash "$PERFGATE" check --profile zero-idle-dgx "$zi_van" 2>&1)
+assert_rc "zero-idle-dgx refuses idle CPU 1.25s/60s (>1.0s/60s)" 1 "$?" "$out"
+
+zi_dgx="$tmp/zi_dgx.json"
+write_zero_idle_receipt "$zi_dgx" "v1.0.1" 0.85 0.04 400 250 0 0
+out=$(bash "$PERFGATE" check --profile zero-idle-dgx "$zi_dgx" 2>&1)
+assert_rc "zero-idle-dgx passes idle CPU 0.85s/60s (<=1.0s/60s)" 0 "$?" "$out"
+
+zi_qps="$tmp/zi_bad_qps.json"
+write_zero_idle_receipt "$zi_qps" "v1.0.2" 0.85 0.25 400 250 0 0
+out=$(bash "$PERFGATE" check --profile zero-idle "$zi_qps" 2>&1)
+assert_rc "zero-idle refuses idle_query_rate_per_sec >0.1 qps" 1 "$?" "$out"
+
+zi_missing_prof="$tmp/zi_missing_prof.json"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["profiles"] = [p for p in d["profiles"] if p["kind"] != "block"]
+json.dump(d, open(sys.argv[2], "w"))
+' "$zi_van" "$zi_missing_prof"
+out=$(bash "$PERFGATE" check --profile zero-idle --require-profiles cpu,heap,allocs,goroutine,mutex,block "$zi_missing_prof" 2>&1)
+assert_rc "check --require-profiles refuses missing block profile" 1 "$?" "$out"
+
+# --- Section 7: Release-to-Release Regression Diff Engine -------------------
+diff_base="$tmp/diff_base.json"
+diff_good="$tmp/diff_good.json"
+diff_reg="$tmp/diff_reg.json"
+diff_leak="$tmp/diff_leak.json"
+diff_json="$tmp/diff.json"
+diff_md="$tmp/diff.md"
+
+write_zero_idle_receipt "$diff_base" "v2.0.0-base" 1.20 0.02 400 250 0 0
+# Improved idle CPU (1.20 -> 0.95), improved throughput (250 -> 280), tiny +10% cold start (400 -> 440),
+# plus near-zero noise 0.0 -> 0.05 on mutex_contention_delay_ms (must NOT false-positive).
+write_zero_idle_receipt "$diff_good" "v2.1.0-good" 0.95 0.02 440 280 0 0
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+for m in d["metrics"]:
+    if m["metric"] == "mutex_contention_delay_ms":
+        m["value"] = 0.05
+json.dump(d, open(sys.argv[1], "w"))
+' "$diff_good"
+
+out=$(bash "$PERFGATE" diff --baseline "$diff_base" --current "$diff_good" --max-regression-pct 15 --out "$diff_json" --md "$diff_md" 2>&1)
+assert_rc "diff passes improved/within-tolerance + 0.0->0.05 near-zero noise" 0 "$?" "$out"
+if [ -s "$diff_json" ] && grep -q '"hanzo.perf-diff.v1"' "$diff_json" && [ -s "$diff_md" ] && grep -q 'IMPROVED' "$diff_md"; then
+  printf 'ok    %-64s\n' "diff writes canonical hanzo.perf-diff.v1 JSON & Markdown table"
+else
+  printf 'FAIL  %-64s\n' "diff missing expected hanzo.perf-diff.v1 JSON or Markdown output"
+  fail=1
+fi
+
+out=$(bash "$PERFGATE" render "$diff_json" 2>&1)
+assert_rc "render produces Markdown from hanzo.perf-diff.v1 report" 0 "$?" "$out"
+
+# Regression: cold_start_ms 400 -> 600 (+50% > 15%) AND workflow_throughput_ops_sec 250 -> 180 (-28% > 15%).
+# Both still satisfy static budgets (600<=2000, 180>=50), so only regression diff catches them!
+write_zero_idle_receipt "$diff_reg" "v2.1.0-reg" 1.20 0.02 600 180 0 0
+out=$(bash "$PERFGATE" diff --baseline "$diff_base" --current "$diff_reg" --max-regression-pct 15 2>&1)
+assert_rc "diff rejects unexplained lower- & higher-is-better regressions" 1 "$?" "$out"
+
+# Strict 0-tolerance: goroutine_leaks 0 -> 1 fails hard!
+write_zero_idle_receipt "$diff_leak" "v2.1.0-leak" 1.20 0.02 400 250 0 1
+out=$(bash "$PERFGATE" diff --baseline "$diff_base" --current "$diff_leak" --max-regression-pct 15 2>&1)
+assert_rc "diff enforces strict 0-tolerance on goroutine_leaks (0->1)" 1 "$?" "$out"
+
+# Explicit documented waivers allow explained regressions; blank waiver fails closed.
+out=$(bash "$PERFGATE" diff --baseline "$diff_base" --current "$diff_reg" \
+  --waiver "cold_start_ms=TLS cert pre-warm added in PR #412" \
+  --waiver "workflow_throughput_ops_sec=Durable fsync audit mode enabled" 2>&1)
+assert_rc "diff passes when regressions carry documented waivers" 0 "$?" "$out"
+
+out=$(bash "$PERFGATE" diff --baseline "$diff_base" --current "$diff_reg" \
+  --waiver "cold_start_ms=   " \
+  --waiver "workflow_throughput_ops_sec=ok" 2>&1)
+assert_rc "diff refuses blank waiver justification fail-closed" 1 "$?" "$out"
+
+# check --baseline integrates static budget + release-to-release regression gate.
+chk_md="$tmp/check_with_diff.md"
+out=$(bash "$PERFGATE" check --profile zero-idle --baseline "$diff_base" --max-regression-pct 15 --md "$chk_md" "$diff_good" 2>&1)
+assert_rc "check --baseline passes healthy release and appends diff table" 0 "$?" "$out"
+if [ -s "$chk_md" ] && grep -q 'Release-to-Release Performance Regression Diff' "$chk_md"; then
+  printf 'ok    %-64s\n' "check --baseline appends diff Markdown table into gate receipt"
+else
+  printf 'FAIL  %-64s\n' "check --baseline did not append diff Markdown table"
+  fail=1
+fi
+
+out=$(bash "$PERFGATE" check --profile zero-idle --baseline "$diff_base" --max-regression-pct 15 "$diff_reg" 2>&1)
+assert_rc "check --baseline fails hard on unexplained regression within static budget" 1 "$?" "$out"
+
 exit "$fail"

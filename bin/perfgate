@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # bin/perfgate — Reusable Hanzo Factory / CI Wave 4 performance, stability,
-# continuous optimization, multi-arch OCI digest, and 24h soak qualification gate.
+# continuous optimization, release-to-release regression diff, multi-arch OCI
+# digest, and 24h soak qualification gate.
 #
 # Baseline Wave 4 thresholds (always enforced fail-closed):
 #   - idle_cpu_millicores          <= 100   m
@@ -8,38 +9,57 @@
 #   - full_tenant_polling_scans    <= 0     scans
 #   - local_health_p95_ms          <= 10    ms
 #
-# Full Wave 4 profile (--profile wave4, or enforced whenever emitted):
-#   - idle_cpu_sec_per_60s         <= 3.0   s/60s   (idle CPU budget)
+# Zero-Idle profile (--profile zero-idle | zero-idle-dgx):
+#   - idle_cpu_sec_per_60s         <= 3.0   s/60s   (VAN; <= 1.0 s/60s on zero-idle-dgx)
+#   - pg_total_conns               <= 64    conns
+#   - idle_pg_conns                <= 32    conns
+#   - idle_query_rate_per_sec      <= 0.1   qps
+#   - tasks_idle_alloc_mb_per_60s  <= 50.0  MB/60s
+#
+# Full Wave 4 & extended Section 7 metrics (enforced in wave4 or whenever emitted):
 #   - loaded_cpu_millicores        <= 2000  m
-#   - tasks_idle_alloc_mb_per_60s  <= 50.0  MB/60s  (tasks idle alloc budget)
 #   - heap_inuse_mb                <= 512   MB      (pprof heap budget)
 #   - mutex_contention_delay_ms    <= 50    ms      (pprof mutex budget)
-#   - pg_total_conns               <= 64    conns   (total PG connection ceiling)
+#   - block_contention_ms          <= 50    ms      (pprof block budget)
+#   - goroutine_count              <= 1000  goroutines
+#   - goroutine_leaks              <= 0     leaks   (strict 0-tolerance)
 #   - pg_pss_mb                    <= 1024  MB      (PostgreSQL PSS memory budget)
 #   - tasks_claim_p95_ms           <= 25    ms      (Tasks claim latency)
 #   - tasks_throughput_ops_sec     >= 100   ops/s   (Tasks throughput floor)
+#   - workflow_throughput_ops_sec  >= 50    ops/s   (Workflow throughput floor)
 #   - retry_amplification_factor   <= 3.0   x       (Retry amplification cap)
+#   - cold_start_ms                <= 2000  ms
+#   - accelerator_utilization_pct  0..100   %       (higher-is-better in diff)
+#   - per_app_incremental_cpu_mc   <= 100   m
+#   - per_app_incremental_mem_mb   <= 256   MB
 #   - Required checks (--profile wave4):
 #       storage_pressure_fault, retry_amplification_fault, tenant_isolation,
 #       quasar_failover, native_lifecycle, k8s_lifecycle, oci_digest_verification
-#   - Required artifacts (--profile wave4): pprof profiles[] + verified oci_images[]
+#   - Optional pprof profile coverage (--require-profiles cpu,heap,allocs,goroutine,mutex,block|all)
 #
 # Subcommands:
-#   bin/perfgate check [--profile baseline|wave4] [--thresholds <json>] [--md <out.md>] <receipt.json>
-#   bin/perfgate run   [--profile baseline|wave4] [--out <out.json>] [--md <out.md>] [--thresholds <json>] -- <cmd...>
-#   bin/perfgate soak  [--duration=24h] [--interval=60s] [--max-samples=N] [--profile baseline|wave4]
+#   bin/perfgate check [--profile baseline|zero-idle|zero-idle-dgx|wave4] [--thresholds <json>]
+#                      [--require-profiles <kinds|all>] [--baseline <prev.json>]
+#                      [--max-regression-pct 15] [--waivers <json>] [--waiver k=reason]
+#                      [--diff-out <diff.json>] [--md <out.md>] <receipt.json>
+#   bin/perfgate diff  --baseline <prev.json> --current <curr.json> [--max-regression-pct 15]
+#                      [--waivers <json>] [--waiver k=reason] [--fail-on-missing]
+#                      [--out <diff.json>] [--md <diff.md>] [--json]
+#   bin/perfgate run   [--profile ...] [--baseline <prev.json>] [--max-regression-pct 15]
+#                      [--out <out.json>] [--md <out.md>] [--thresholds <json>] -- <cmd...>
+#   bin/perfgate soak  [--duration=24h] [--interval=60s] [--max-samples=N] [--profile ...]
 #                      [--thresholds <json>] [--fault-cmd <cmd>] [--fault-every=N] [--fail-fast]
 #                      [--out <soak.json>] [--md <soak.md>] -- <sample-cmd...>
 #   bin/perfgate digest [--platforms linux/amd64,linux/arm64] [--manifest-file <path>]
 #                       [--allow-mutable] [--out <json>] <image-ref>
 #   bin/perfgate render [--out <out.md>] <receipt.json>
 #
-# Any missing required metric/check, failed suite, malformed JSON, digest
-# mismatch, or budget breach fails closed (exit 1).
+# Any missing required metric/check, unexplained regression, failed suite,
+# malformed JSON, digest mismatch, or budget breach fails closed (exit 1).
 set -euo pipefail
 
 usage() {
-	sed -n '2,39p' "$0"
+	sed -n '2,58p' "$0"
 }
 
 if [ $# -lt 1 ]; then
@@ -55,9 +75,9 @@ case "$MODE" in
 	usage
 	exit 0
 	;;
-check | run | soak | digest | render) ;;
+check | diff | run | soak | digest | render) ;;
 *)
-	echo "perfgate: unknown subcommand: $MODE (want check, run, soak, digest, or render)" >&2
+	echo "perfgate: unknown subcommand: $MODE (want check, diff, run, soak, digest, or render)" >&2
 	exit 2
 	;;
 esac
@@ -82,6 +102,19 @@ BASELINE_THRESHOLDS = {
     "local_health_p95_ms":       {"max": 10.0,   "unit": "ms"},
 }
 
+ZERO_IDLE_THRESHOLDS = {
+    **BASELINE_THRESHOLDS,
+    "idle_cpu_sec_per_60s":        {"max": 3.0,   "unit": "s/60s"},
+    "pg_total_conns":              {"max": 64.0,  "unit": "conns"},
+    "idle_query_rate_per_sec":     {"max": 0.1,   "unit": "qps"},
+    "tasks_idle_alloc_mb_per_60s": {"max": 50.0,  "unit": "MB/60s"},
+}
+
+ZERO_IDLE_DGX_THRESHOLDS = {
+    **ZERO_IDLE_THRESHOLDS,
+    "idle_cpu_sec_per_60s":        {"max": 1.0,   "unit": "s/60s"},
+}
+
 WAVE4_EXTRA_THRESHOLDS = {
     "idle_cpu_sec_per_60s":        {"max": 3.0,    "unit": "s/60s"},
     "loaded_cpu_millicores":       {"max": 2000.0, "unit": "m"},
@@ -96,6 +129,69 @@ WAVE4_EXTRA_THRESHOLDS = {
 }
 
 WAVE4_ALL_THRESHOLDS = {**BASELINE_THRESHOLDS, **WAVE4_EXTRA_THRESHOLDS}
+
+EXTENDED_EXTRA_THRESHOLDS = {
+    "dgx_idle_cpu_sec_per_60s":    {"max": 1.0,    "unit": "s/60s"},
+    "van_idle_cpu_sec_per_60s":    {"max": 3.0,    "unit": "s/60s"},
+    "goroutine_count":             {"max": 1000.0, "unit": "goroutines"},
+    "goroutine_leaks":             {"max": 0.0,    "unit": "leaks"},
+    "block_contention_ms":         {"max": 50.0,   "unit": "ms"},
+    "idle_query_rate_per_sec":     {"max": 0.1,    "unit": "qps"},
+    "workflow_throughput_ops_sec": {"min": 50.0,   "unit": "ops/s"},
+    "cold_start_ms":               {"max": 2000.0, "unit": "ms"},
+    "accelerator_utilization_pct": {"min": 0.0, "max": 100.0, "unit": "%"},
+    "per_app_incremental_cpu_mc":  {"max": 100.0,  "unit": "m"},
+    "per_app_incremental_mem_mb":  {"max": 256.0,  "unit": "MB"},
+}
+
+EXTENDED_ALL_THRESHOLDS = {**WAVE4_ALL_THRESHOLDS, **EXTENDED_EXTRA_THRESHOLDS}
+
+TOP_LEVEL_METRIC_FIELDS = (
+    "goroutine_count",
+    "goroutine_leaks",
+    "block_contention_ms",
+    "idle_query_rate_per_sec",
+    "workflow_throughput_ops_sec",
+    "cold_start_ms",
+    "accelerator_utilization_pct",
+    "per_app_incremental_cpu_mc",
+    "per_app_incremental_mem_mb",
+    "dgx_idle_cpu_sec_per_60s",
+    "van_idle_cpu_sec_per_60s",
+)
+
+KNOWN_PROFILE_KINDS = ("cpu", "heap", "allocs", "goroutine", "mutex", "block")
+
+DEFAULT_MAX_REGRESSION_PCT = 15.0
+DEFAULT_ABS_FLOOR = 0.1
+
+DEFAULT_METRIC_POLICIES = {
+    "full_tenant_polling_scans":   {"direction": "lower_is_better",  "abs_floor": 0.0,  "strict_zero": True,  "unit": "scans"},
+    "goroutine_leaks":             {"direction": "lower_is_better",  "abs_floor": 0.0,  "strict_zero": True,  "unit": "leaks"},
+    "tasks_throughput_ops_sec":    {"direction": "higher_is_better", "abs_floor": 1.0,  "strict_zero": False, "unit": "ops/s"},
+    "workflow_throughput_ops_sec": {"direction": "higher_is_better", "abs_floor": 1.0,  "strict_zero": False, "unit": "ops/s"},
+    "accelerator_utilization_pct": {"direction": "higher_is_better", "abs_floor": 1.0,  "strict_zero": False, "unit": "%"},
+    "idle_cpu_millicores":         {"direction": "lower_is_better",  "abs_floor": 1.0,  "strict_zero": False, "unit": "m"},
+    "idle_cpu_sec_per_60s":        {"direction": "lower_is_better",  "abs_floor": 0.1,  "strict_zero": False, "unit": "s/60s"},
+    "dgx_idle_cpu_sec_per_60s":    {"direction": "lower_is_better",  "abs_floor": 0.1,  "strict_zero": False, "unit": "s/60s"},
+    "van_idle_cpu_sec_per_60s":    {"direction": "lower_is_better",  "abs_floor": 0.1,  "strict_zero": False, "unit": "s/60s"},
+    "loaded_cpu_millicores":       {"direction": "lower_is_better",  "abs_floor": 10.0, "strict_zero": False, "unit": "m"},
+    "tasks_idle_alloc_mb_per_60s": {"direction": "lower_is_better",  "abs_floor": 1.0,  "strict_zero": False, "unit": "MB/60s"},
+    "heap_inuse_mb":               {"direction": "lower_is_better",  "abs_floor": 4.0,  "strict_zero": False, "unit": "MB"},
+    "mutex_contention_delay_ms":   {"direction": "lower_is_better",  "abs_floor": 0.5,  "strict_zero": False, "unit": "ms"},
+    "block_contention_ms":         {"direction": "lower_is_better",  "abs_floor": 0.5,  "strict_zero": False, "unit": "ms"},
+    "goroutine_count":             {"direction": "lower_is_better",  "abs_floor": 5.0,  "strict_zero": False, "unit": "goroutines"},
+    "pg_total_conns":              {"direction": "lower_is_better",  "abs_floor": 2.0,  "strict_zero": False, "unit": "conns"},
+    "idle_pg_conns":               {"direction": "lower_is_better",  "abs_floor": 2.0,  "strict_zero": False, "unit": "conns"},
+    "pg_pss_mb":                   {"direction": "lower_is_better",  "abs_floor": 8.0,  "strict_zero": False, "unit": "MB"},
+    "idle_query_rate_per_sec":     {"direction": "lower_is_better",  "abs_floor": 0.02, "strict_zero": False, "unit": "qps"},
+    "local_health_p95_ms":         {"direction": "lower_is_better",  "abs_floor": 0.25, "strict_zero": False, "unit": "ms"},
+    "tasks_claim_p95_ms":          {"direction": "lower_is_better",  "abs_floor": 0.5,  "strict_zero": False, "unit": "ms"},
+    "retry_amplification_factor":  {"direction": "lower_is_better",  "abs_floor": 0.1,  "strict_zero": False, "unit": "x"},
+    "cold_start_ms":               {"direction": "lower_is_better",  "abs_floor": 25.0, "strict_zero": False, "unit": "ms"},
+    "per_app_incremental_cpu_mc":  {"direction": "lower_is_better",  "abs_floor": 2.0,  "strict_zero": False, "unit": "m"},
+    "per_app_incremental_mem_mb":  {"direction": "lower_is_better",  "abs_floor": 4.0,  "strict_zero": False, "unit": "MB"},
+}
 
 WAVE4_REQUIRED_CHECKS = [
     "storage_pressure_fault",
@@ -148,10 +244,17 @@ def resolve_thresholds(profile: str, overrides_raw: str) -> dict:
     p = (profile or "baseline").strip().lower()
     if p == "baseline":
         base = {k: dict(v) for k, v in BASELINE_THRESHOLDS.items()}
+    elif p in ("zero-idle", "zero-idle-van"):
+        base = {k: dict(v) for k, v in ZERO_IDLE_THRESHOLDS.items()}
+    elif p == "zero-idle-dgx":
+        base = {k: dict(v) for k, v in ZERO_IDLE_DGX_THRESHOLDS.items()}
     elif p == "wave4":
         base = {k: dict(v) for k, v in WAVE4_ALL_THRESHOLDS.items()}
     else:
-        print(f"::error::perfgate: unknown --profile {profile!r} (want baseline or wave4)", file=sys.stderr)
+        print(
+            f"::error::perfgate: unknown --profile {profile!r} (want baseline, zero-idle, zero-idle-dgx, or wave4)",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     if overrides_raw and overrides_raw.strip():
@@ -164,7 +267,7 @@ def resolve_thresholds(profile: str, overrides_raw: str) -> dict:
             print("::error::perfgate: --thresholds must be a JSON object", file=sys.stderr)
             sys.exit(2)
         for k, v in overrides.items():
-            default_unit = WAVE4_ALL_THRESHOLDS.get(k, {}).get("unit", "")
+            default_unit = EXTENDED_ALL_THRESHOLDS.get(k, {}).get("unit", "")
             if isinstance(v, (int, float)):
                 base[k] = {"max": float(v), "unit": default_unit}
             elif isinstance(v, dict) and ("max" in v or "min" in v):
@@ -198,6 +301,16 @@ def write_atomic(path: str, text: str):
 
 def extract_observed_metrics(data: dict) -> dict:
     observed = {}
+    if not isinstance(data, dict):
+        return observed
+    # 1. Top-level first-class Section 7 metric fields.
+    for key in TOP_LEVEL_METRIC_FIELDS:
+        if key in data and data[key] is not None and not isinstance(data[key], bool):
+            try:
+                observed[key] = float(data[key])
+            except (TypeError, ValueError):
+                pass
+    # 2. Inline thresholds map.
     raw_thresholds = data.get("thresholds")
     if isinstance(raw_thresholds, dict):
         for k, v in raw_thresholds.items():
@@ -206,6 +319,7 @@ def extract_observed_metrics(data: dict) -> dict:
                     observed[k] = float(v["observed"])
                 except (TypeError, ValueError):
                     pass
+    # 3. Explicit metric samples (later entries win).
     raw_metrics = data.get("metrics")
     if isinstance(raw_metrics, list):
         for m in raw_metrics:
@@ -223,7 +337,51 @@ def extract_observed_metrics(data: dict) -> dict:
     return observed
 
 
-def evaluate_receipt(data: dict, profile: str, thresholds_raw: str):
+def extract_metric_units(baseline: dict, current: dict) -> dict:
+    units = {k: v.get("unit", "") for k, v in EXTENDED_ALL_THRESHOLDS.items() if v.get("unit")}
+    for d in (baseline, current):
+        if not isinstance(d, dict):
+            continue
+        raw_t = d.get("thresholds")
+        if isinstance(raw_t, dict):
+            for k, v in raw_t.items():
+                if isinstance(v, dict) and v.get("unit"):
+                    units[k] = str(v["unit"])
+        raw_m = d.get("metrics")
+        if isinstance(raw_m, list):
+            for m in raw_m:
+                if isinstance(m, dict) and isinstance(m.get("metric"), str) and m.get("unit"):
+                    units[m["metric"]] = str(m["unit"])
+    return units
+
+
+def check_profile_coverage(profiles: list, required_items: list):
+    want = set()
+    for raw in required_items:
+        if not raw:
+            continue
+        for tok in str(raw).split(","):
+            k = tok.strip().lower()
+            if not k:
+                continue
+            if k == "all":
+                want.update(KNOWN_PROFILE_KINDS)
+                continue
+            if k not in KNOWN_PROFILE_KINDS:
+                return [], f"unknown required profile kind {k!r} (want one of {', '.join(KNOWN_PROFILE_KINDS)})"
+            want.add(k)
+    present = set()
+    if isinstance(profiles, list):
+        for p in profiles:
+            if isinstance(p, dict):
+                k = str(p.get("kind", "")).strip().lower()
+                path = str(p.get("path", "")).strip()
+                if k and path:
+                    present.add(k)
+    return sorted(want - present), ""
+
+
+def evaluate_receipt(data: dict, profile: str, thresholds_raw: str, require_profiles: str = ""):
     if not isinstance(data, dict):
         return False, "baseline", [], ["receipt root must be a JSON object"]
 
@@ -251,8 +409,8 @@ def evaluate_receipt(data: dict, profile: str, thresholds_raw: str):
         errors.append(f"receipt passed={data.get('passed')!r}, want true")
 
     observed = extract_observed_metrics(data)
-    # Enforce any known Wave 4 metric present in the receipt even in baseline mode.
-    for k, spec in WAVE4_ALL_THRESHOLDS.items():
+    # Enforce any known Wave 4 / Zero-Idle / Section 7 metric present in the receipt.
+    for k, spec in EXTENDED_ALL_THRESHOLDS.items():
         if k not in thresholds and k in observed:
             thresholds[k] = dict(spec)
 
@@ -304,6 +462,24 @@ def evaluate_receipt(data: dict, profile: str, thresholds_raw: str):
         if not isinstance(oci_images, list) or len(oci_images) == 0:
             errors.append("missing oci_images multi-arch digest verification records in wave4 receipt")
 
+    profiles = data.get("profiles") or []
+    if isinstance(profiles, list):
+        for idx_p, p in enumerate(profiles):
+            if not isinstance(p, dict) or not str(p.get("kind", "")).strip() or not str(p.get("path", "")).strip():
+                errors.append(f"profile entry #{idx_p} missing kind or path")
+    req_profiles = []
+    if isinstance(data.get("required_profiles"), list):
+        req_profiles.extend(data["required_profiles"])
+    if require_profiles and require_profiles.strip():
+        req_profiles.append(require_profiles)
+    if req_profiles:
+        missing_p, perr = check_profile_coverage(profiles, req_profiles)
+        if perr:
+            errors.append(perr)
+        else:
+            for mk in missing_p:
+                errors.append(f"missing required pprof profile kind {mk!r}")
+
     oci_images = data.get("oci_images") or []
     if isinstance(oci_images, list):
         for img in oci_images:
@@ -321,7 +497,267 @@ def evaluate_receipt(data: dict, profile: str, thresholds_raw: str):
     return len(errors) == 0, eff_profile, evals, errors
 
 
-def render_gate_markdown(data: dict, passed: bool, profile: str, evals: list, errors: list, receipt_path: str = "") -> str:
+def metric_policy(name: str) -> dict:
+    if name in DEFAULT_METRIC_POLICIES:
+        return dict(DEFAULT_METRIC_POLICIES[name])
+    lower = name.lower()
+    direction = "lower_is_better"
+    if "throughput" in lower or lower.endswith("_ops_sec") or lower.endswith("utilization_pct"):
+        direction = "higher_is_better"
+    return {"direction": direction, "abs_floor": DEFAULT_ABS_FLOOR, "strict_zero": False, "unit": ""}
+
+
+def parse_waivers(waivers_raw: str, waiver_items: list) -> dict:
+    out = {}
+    if waivers_raw and waivers_raw.strip():
+        try:
+            parsed = json.loads(waivers_raw)
+        except json.JSONDecodeError as e:
+            print(f"::error::perfgate: invalid --waivers JSON: {e}", file=sys.stderr)
+            sys.exit(2)
+        if not isinstance(parsed, dict):
+            print("::error::perfgate: --waivers must be a JSON object mapping metric -> justification", file=sys.stderr)
+            sys.exit(2)
+        for k, v in parsed.items():
+            out[str(k)] = "" if v is None else str(v)
+    for item in waiver_items or []:
+        if "=" not in item:
+            print(f"::error::perfgate: --waiver {item!r} must be in metric=justification format", file=sys.stderr)
+            sys.exit(2)
+        k, v = item.split("=", 1)
+        out[k.strip()] = v
+    return out
+
+
+def compare_baseline(baseline: dict, current: dict, max_reg_pct: float = DEFAULT_MAX_REGRESSION_PCT, waivers: dict = None, fail_on_missing: bool = False) -> dict:
+    if max_reg_pct < 0:
+        max_reg_pct = DEFAULT_MAX_REGRESSION_PCT
+
+    merged_waivers = {}
+    if isinstance(current, dict) and isinstance(current.get("waivers"), dict):
+        for k, v in current["waivers"].items():
+            merged_waivers[str(k)] = "" if v is None else str(v)
+    if waivers:
+        for k, v in waivers.items():
+            merged_waivers[str(k)] = "" if v is None else str(v)
+
+    base_metrics = extract_observed_metrics(baseline)
+    curr_metrics = extract_observed_metrics(current)
+    units = extract_metric_units(baseline, current)
+
+    all_keys = sorted(set(base_metrics.keys()) | set(curr_metrics.keys()))
+    comparisons = []
+    missing_in_current = []
+    added_in_current = []
+    errors = []
+    improved_count = 0
+    regressed_count = 0
+    waived_count = 0
+
+    for name in all_keys:
+        in_base = name in base_metrics
+        in_curr = name in curr_metrics
+        if in_base and not in_curr:
+            missing_in_current.append(name)
+            if fail_on_missing:
+                errors.append(f"metric {name!r} present in baseline ({base_metrics[name]:g}) is missing in current receipt")
+            continue
+        if not in_base and in_curr:
+            added_in_current.append(name)
+            continue
+
+        b_val = base_metrics[name]
+        c_val = curr_metrics[name]
+        pol = metric_policy(name)
+        unit = units.get(name) or pol.get("unit", "")
+        direction = pol["direction"]
+        abs_floor = float(pol["abs_floor"])
+        strict_zero = bool(pol["strict_zero"])
+
+        entry = {
+            "metric": name,
+            "direction": direction,
+            "baseline": b_val,
+            "current": c_val,
+            "delta": 0.0,
+            "abs_floor": abs_floor,
+            "max_regression_pct": max_reg_pct,
+            "verdict": "unchanged",
+        }
+        if unit:
+            entry["unit"] = unit
+        if strict_zero:
+            entry["strict_zero"] = True
+
+        if math.isnan(b_val) or math.isinf(b_val) or math.isnan(c_val) or math.isinf(c_val):
+            reason = f"metric {name} has non-finite value (baseline={b_val}, current={c_val})"
+            entry["verdict"] = "regressed"
+            entry["reason"] = reason
+            regressed_count += 1
+            errors.append(reason)
+            comparisons.append(entry)
+            continue
+
+        delta = c_val - b_val
+        entry["delta"] = round(delta, 6)
+        if b_val != 0:
+            entry["delta_pct"] = round((delta / abs(b_val)) * 100.0, 2)
+        elif c_val == 0:
+            entry["delta_pct"] = 0.0
+
+        adverse = (b_val - c_val) if direction == "higher_is_better" else delta
+        is_reg = False
+        reg_reason = ""
+
+        if strict_zero:
+            if adverse > 0:
+                is_reg = True
+                reg_reason = f"strict 0-tolerance metric {name} regressed from {b_val:g}{unit} to {c_val:g}{unit} (+{adverse:g}{unit})"
+            elif adverse < 0:
+                entry["verdict"] = "improved"
+                improved_count += 1
+            else:
+                entry["verdict"] = "unchanged"
+        elif adverse < 0:
+            entry["verdict"] = "improved"
+            improved_count += 1
+        elif adverse == 0:
+            entry["verdict"] = "unchanged"
+        elif adverse <= abs_floor:
+            entry["verdict"] = "within_tolerance"
+            entry["reason"] = f"delta {adverse:g}{unit} within absolute floor tolerance <= {abs_floor:g}{unit}"
+        else:
+            if b_val == 0:
+                is_reg = True
+                reg_reason = f"metric {name} regressed from 0{unit} to {c_val:g}{unit} (exceeds abs floor {abs_floor:g}{unit})"
+            else:
+                adverse_pct = (adverse / abs(b_val)) * 100.0
+                if adverse_pct > max_reg_pct:
+                    is_reg = True
+                    if direction == "higher_is_better":
+                        reg_reason = (
+                            f"higher-is-better metric {name} dropped from {b_val:g}{unit} to {c_val:g}{unit} "
+                            f"(-{adverse_pct:.2f}% exceeds max regression {max_reg_pct:.2f}%)"
+                        )
+                    else:
+                        reg_reason = (
+                            f"metric {name} regressed from {b_val:g}{unit} to {c_val:g}{unit} "
+                            f"(+{adverse_pct:.2f}% exceeds max regression {max_reg_pct:.2f}%)"
+                        )
+                else:
+                    entry["verdict"] = "within_tolerance"
+
+        if is_reg:
+            if name in merged_waivers:
+                justification = merged_waivers[name].strip()
+                if not justification:
+                    entry["verdict"] = "regressed"
+                    entry["reason"] = reg_reason + " (waiver rejected: empty justification)"
+                    regressed_count += 1
+                    errors.append(entry["reason"])
+                else:
+                    entry["verdict"] = "waived"
+                    entry["waiver"] = justification
+                    entry["reason"] = reg_reason
+                    waived_count += 1
+            else:
+                entry["verdict"] = "regressed"
+                entry["reason"] = reg_reason
+                regressed_count += 1
+                errors.append(reg_reason)
+
+        comparisons.append(entry)
+
+    if len(comparisons) == 0:
+        errors.append("no comparable numeric metrics between baseline and current receipts")
+
+    report = {
+        "schema": "hanzo.perf-diff.v1",
+        "generated_at": utc_now_iso(),
+        "max_regression_pct": max_reg_pct,
+        "passed": len(errors) == 0,
+        "compared_count": len(comparisons),
+        "improved_count": improved_count,
+        "regressed_count": regressed_count,
+        "waived_count": waived_count,
+        "comparisons": comparisons,
+    }
+    if isinstance(baseline, dict) and baseline.get("commit"):
+        report["baseline_commit"] = str(baseline["commit"])
+    if isinstance(current, dict) and current.get("commit"):
+        report["current_commit"] = str(current["commit"])
+    if missing_in_current:
+        report["missing_in_current"] = missing_in_current
+    if added_in_current:
+        report["added_in_current"] = added_in_current
+    if errors:
+        report["errors"] = errors
+    return report
+
+
+def render_diff_markdown(report: dict) -> str:
+    lines = [
+        "## Hanzo Release-to-Release Performance Regression Diff",
+        "",
+        f"- **Schema:** `{report.get('schema', 'hanzo.perf-diff.v1')}`",
+    ]
+    if report.get("baseline_commit"):
+        lines.append(f"- **Baseline Commit:** `{report['baseline_commit']}`")
+    if report.get("current_commit"):
+        lines.append(f"- **Current Commit:** `{report['current_commit']}`")
+    lines.append(f"- **Max Regression Budget:** `{report.get('max_regression_pct', DEFAULT_MAX_REGRESSION_PCT):g}%`")
+    lines.append(
+        f"- **Summary:** {report.get('compared_count', 0)} compared | "
+        f"{report.get('improved_count', 0)} improved | "
+        f"{report.get('waived_count', 0)} waived | "
+        f"{report.get('regressed_count', 0)} regressed"
+    )
+    lines.append(f"- **Verdict:** **{'PASS' if report.get('passed') else 'FAIL'}**")
+    lines.append("")
+
+    comparisons = report.get("comparisons") or []
+    if comparisons:
+        lines.append("| Metric | Direction | Baseline | Current | Delta | Delta% | Verdict |")
+        lines.append("|---|---|---:|---:|---:|---:|---|")
+        for c in comparisons:
+            u = c.get("unit", "")
+            dir_lbl = "higher" if c.get("direction") == "higher_is_better" else "lower"
+            if c.get("strict_zero"):
+                dir_lbl += " (strict-0)"
+            d = c.get("delta", 0.0)
+            delta_str = f"0{u}" if d == 0 else f"{d:+g}{u}"
+            if "delta_pct" in c and c["delta_pct"] is not None:
+                dp = c["delta_pct"]
+                pct_str = "0.00%" if dp == 0 else f"{dp:+.2f}%"
+            else:
+                pct_str = "n/a (from 0)"
+            v_lbl = str(c.get("verdict", "")).replace("_", " ").upper()
+            lines.append(
+                f"| `{c['metric']}` | {dir_lbl} | {c['baseline']:g}{u} | {c['current']:g}{u} | {delta_str} | {pct_str} | {v_lbl} |"
+            )
+
+    waived = [c for c in comparisons if c.get("verdict") == "waived"]
+    if waived:
+        lines += ["", "### Documented Waivers", ""]
+        for w in waived:
+            lines.append(f"- `{w['metric']}`: {w.get('reason', '')} _(waiver: {w.get('waiver', '')})_")
+
+    missing = report.get("missing_in_current") or []
+    if missing:
+        lines += ["", "### Metrics Present Only in Baseline", ""]
+        for m in missing:
+            lines.append(f"- `{m}`")
+
+    errs = report.get("errors") or []
+    if errs:
+        lines += ["", "### Unexplained Regressions / Failures", ""]
+        for e in errs:
+            lines.append(f"- {e}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_gate_markdown(data: dict, passed: bool, profile: str, evals: list, errors: list, receipt_path: str = "", diff_report: dict = None) -> str:
     lines = ["## Hanzo CI Performance & Stability Gate Receipt", ""]
     if receipt_path:
         lines.append(f"- **Receipt:** `{receipt_path}`")
@@ -366,7 +802,10 @@ def render_gate_markdown(data: dict, passed: bool, profile: str, evals: list, er
         for e in errors:
             lines.append(f"- {e}")
     lines.append("")
-    return "\n".join(lines)
+    out = "\n".join(lines)
+    if diff_report is not None:
+        out += "\n" + render_diff_markdown(diff_report)
+    return out
 
 
 def render_soak_markdown(sr: dict) -> str:
@@ -533,10 +972,33 @@ def verify_oci_digest(ref: str, raw_bytes: bytes, expected_platforms: list, requ
     return rec
 
 
+def load_json_file(path: str, label: str) -> dict:
+    if not os.path.isfile(path):
+        print(f"::error::perfgate: {label} file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as e:
+        print(f"::error::perfgate: malformed {label} JSON in {path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print(f"::error::perfgate: {label} JSON root must be an object: {path}", file=sys.stderr)
+        sys.exit(1)
+    return data
+
+
 def cmd_check(args):
     thresholds_raw = os.environ.get("PERFGATE_THRESHOLDS", "")
     profile = os.environ.get("PERFGATE_PROFILE", "")
     md_out = os.environ.get("PERFGATE_MD", "")
+    baseline_path = os.environ.get("PERFGATE_BASELINE", "")
+    max_reg_raw = os.environ.get("PERFGATE_MAX_REGRESSION_PCT", str(DEFAULT_MAX_REGRESSION_PCT))
+    waivers_raw = os.environ.get("PERFGATE_WAIVERS", "")
+    waiver_items = []
+    diff_out = os.environ.get("PERFGATE_DIFF_OUT", "")
+    require_profiles = os.environ.get("PERFGATE_REQUIRE_PROFILES", "")
+    fail_on_missing = False
     pos = []
     i = 0
     while i < len(args):
@@ -553,6 +1015,32 @@ def cmd_check(args):
             md_out = args[i + 1]; i += 2
         elif a.startswith("--md="):
             md_out = a.split("=", 1)[1]; i += 1
+        elif a == "--baseline":
+            baseline_path = args[i + 1]; i += 2
+        elif a.startswith("--baseline="):
+            baseline_path = a.split("=", 1)[1]; i += 1
+        elif a == "--max-regression-pct":
+            max_reg_raw = args[i + 1]; i += 2
+        elif a.startswith("--max-regression-pct="):
+            max_reg_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waivers":
+            waivers_raw = args[i + 1]; i += 2
+        elif a.startswith("--waivers="):
+            waivers_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waiver":
+            waiver_items.append(args[i + 1]); i += 2
+        elif a.startswith("--waiver="):
+            waiver_items.append(a.split("=", 1)[1]); i += 1
+        elif a == "--diff-out":
+            diff_out = args[i + 1]; i += 2
+        elif a.startswith("--diff-out="):
+            diff_out = a.split("=", 1)[1]; i += 1
+        elif a == "--require-profiles":
+            require_profiles = args[i + 1]; i += 2
+        elif a.startswith("--require-profiles="):
+            require_profiles = a.split("=", 1)[1]; i += 1
+        elif a == "--fail-on-missing":
+            fail_on_missing = True; i += 1
         elif a.startswith("-"):
             print(f"perfgate check: unknown option: {a}", file=sys.stderr)
             sys.exit(2)
@@ -563,19 +1051,28 @@ def cmd_check(args):
         print("perfgate check requires <receipt.json>", file=sys.stderr)
         sys.exit(2)
     receipt_path = pos[0]
-    if not os.path.isfile(receipt_path):
-        print(f"::error::perfgate: receipt file not found: {receipt_path}", file=sys.stderr)
-        sys.exit(1)
+    data = load_json_file(receipt_path, "receipt")
 
-    try:
-        with open(receipt_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception as e:
-        print(f"::error::perfgate: malformed receipt JSON in {receipt_path}: {e}", file=sys.stderr)
-        sys.exit(1)
+    passed, eff_profile, evals, errors = evaluate_receipt(data, profile, thresholds_raw, require_profiles)
 
-    passed, eff_profile, evals, errors = evaluate_receipt(data, profile, thresholds_raw)
-    md = render_gate_markdown(data, passed, eff_profile, evals, errors, receipt_path)
+    diff_report = None
+    if baseline_path and baseline_path.strip():
+        try:
+            max_reg_pct = float(max_reg_raw) if str(max_reg_raw).strip() else DEFAULT_MAX_REGRESSION_PCT
+        except ValueError:
+            print(f"::error::perfgate check: invalid --max-regression-pct {max_reg_raw!r}", file=sys.stderr)
+            sys.exit(2)
+        waivers = parse_waivers(waivers_raw, waiver_items)
+        base_data = load_json_file(baseline_path, "baseline receipt")
+        diff_report = compare_baseline(base_data, data, max_reg_pct=max_reg_pct, waivers=waivers, fail_on_missing=fail_on_missing)
+        if diff_out:
+            write_atomic(diff_out, json.dumps(diff_report, indent=2, sort_keys=True) + "\n")
+        if not diff_report["passed"]:
+            passed = False
+            for derr in diff_report.get("errors") or []:
+                errors.append(f"regression diff: {derr}")
+
+    md = render_gate_markdown(data, passed, eff_profile, evals, errors, receipt_path, diff_report=diff_report)
 
     if md_out:
         write_atomic(md_out, md)
@@ -591,7 +1088,111 @@ def cmd_check(args):
         sys.exit(1)
 
     suites_cnt = len(data.get("suites") or [])
-    print(f"OK: perfgate ({eff_profile}) verified {suites_cnt} suite(s) and {len(evals)} threshold(s)")
+    if diff_report is not None:
+        print(
+            f"OK: perfgate ({eff_profile}) verified {suites_cnt} suite(s), {len(evals)} threshold(s), "
+            f"and {diff_report['compared_count']} baseline diff metric(s) "
+            f"(improved={diff_report['improved_count']}, waived={diff_report['waived_count']}, regressed=0)"
+        )
+    else:
+        print(f"OK: perfgate ({eff_profile}) verified {suites_cnt} suite(s) and {len(evals)} threshold(s)")
+
+
+def cmd_diff(args):
+    baseline_path = os.environ.get("PERFGATE_BASELINE", "")
+    current_path = ""
+    max_reg_raw = os.environ.get("PERFGATE_MAX_REGRESSION_PCT", str(DEFAULT_MAX_REGRESSION_PCT))
+    waivers_raw = os.environ.get("PERFGATE_WAIVERS", "")
+    waiver_items = []
+    out_path = os.environ.get("PERFGATE_DIFF_OUT", "")
+    md_out = os.environ.get("PERFGATE_MD", "")
+    emit_json = False
+    fail_on_missing = False
+    pos = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--baseline":
+            baseline_path = args[i + 1]; i += 2
+        elif a.startswith("--baseline="):
+            baseline_path = a.split("=", 1)[1]; i += 1
+        elif a == "--current":
+            current_path = args[i + 1]; i += 2
+        elif a.startswith("--current="):
+            current_path = a.split("=", 1)[1]; i += 1
+        elif a == "--max-regression-pct":
+            max_reg_raw = args[i + 1]; i += 2
+        elif a.startswith("--max-regression-pct="):
+            max_reg_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waivers":
+            waivers_raw = args[i + 1]; i += 2
+        elif a.startswith("--waivers="):
+            waivers_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waiver":
+            waiver_items.append(args[i + 1]); i += 2
+        elif a.startswith("--waiver="):
+            waiver_items.append(a.split("=", 1)[1]); i += 1
+        elif a == "--out":
+            out_path = args[i + 1]; i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]; i += 1
+        elif a == "--md":
+            md_out = args[i + 1]; i += 2
+        elif a.startswith("--md="):
+            md_out = a.split("=", 1)[1]; i += 1
+        elif a == "--json":
+            emit_json = True; i += 1
+        elif a == "--fail-on-missing":
+            fail_on_missing = True; i += 1
+        elif a.startswith("-"):
+            print(f"perfgate diff: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            pos.append(a); i += 1
+
+    if not baseline_path and len(pos) >= 1:
+        baseline_path = pos.pop(0)
+    if not current_path and len(pos) >= 1:
+        current_path = pos.pop(0)
+
+    if not baseline_path or not current_path:
+        print("perfgate diff requires --baseline <prev.json> and --current <curr.json>", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        max_reg_pct = float(max_reg_raw) if str(max_reg_raw).strip() else DEFAULT_MAX_REGRESSION_PCT
+    except ValueError:
+        print(f"::error::perfgate diff: invalid --max-regression-pct {max_reg_raw!r}", file=sys.stderr)
+        sys.exit(2)
+
+    waivers = parse_waivers(waivers_raw, waiver_items)
+    base_data = load_json_file(baseline_path, "baseline receipt")
+    curr_data = load_json_file(current_path, "current receipt")
+
+    report = compare_baseline(base_data, curr_data, max_reg_pct=max_reg_pct, waivers=waivers, fail_on_missing=fail_on_missing)
+    json_payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    md = render_diff_markdown(report)
+
+    if out_path:
+        write_atomic(out_path, json_payload)
+    if md_out:
+        write_atomic(md_out, md)
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as sf:
+            sf.write(md)
+
+    if emit_json:
+        sys.stdout.write(json_payload)
+    else:
+        sys.stdout.write(md)
+
+    if not report["passed"]:
+        for err in report.get("errors") or []:
+            print(f"::error::perfgate diff: {err}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_run(args):
@@ -599,6 +1200,12 @@ def cmd_run(args):
     profile = os.environ.get("PERFGATE_PROFILE", "")
     out_path = os.environ.get("PERFGATE_RECEIPT", "")
     md_out = os.environ.get("PERFGATE_MD", "")
+    baseline_path = os.environ.get("PERFGATE_BASELINE", "")
+    max_reg_raw = os.environ.get("PERFGATE_MAX_REGRESSION_PCT", "")
+    waivers_raw = os.environ.get("PERFGATE_WAIVERS", "")
+    waiver_items = []
+    diff_out = os.environ.get("PERFGATE_DIFF_OUT", "")
+    require_profiles = os.environ.get("PERFGATE_REQUIRE_PROFILES", "")
     cmd = []
     i = 0
     while i < len(args):
@@ -619,6 +1226,30 @@ def cmd_run(args):
             md_out = args[i + 1]; i += 2
         elif a.startswith("--md="):
             md_out = a.split("=", 1)[1]; i += 1
+        elif a == "--baseline":
+            baseline_path = args[i + 1]; i += 2
+        elif a.startswith("--baseline="):
+            baseline_path = a.split("=", 1)[1]; i += 1
+        elif a == "--max-regression-pct":
+            max_reg_raw = args[i + 1]; i += 2
+        elif a.startswith("--max-regression-pct="):
+            max_reg_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waivers":
+            waivers_raw = args[i + 1]; i += 2
+        elif a.startswith("--waivers="):
+            waivers_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--waiver":
+            waiver_items.append(args[i + 1]); i += 2
+        elif a.startswith("--waiver="):
+            waiver_items.append(a.split("=", 1)[1]); i += 1
+        elif a == "--diff-out":
+            diff_out = args[i + 1]; i += 2
+        elif a.startswith("--diff-out="):
+            diff_out = a.split("=", 1)[1]; i += 1
+        elif a == "--require-profiles":
+            require_profiles = args[i + 1]; i += 2
+        elif a.startswith("--require-profiles="):
+            require_profiles = a.split("=", 1)[1]; i += 1
         elif a == "--":
             cmd = args[i + 1:]
             break
@@ -697,6 +1328,18 @@ def cmd_run(args):
             check_args += ["--thresholds", thresholds_raw]
         if md_out:
             check_args += ["--md", md_out]
+        if baseline_path:
+            check_args += ["--baseline", baseline_path]
+        if max_reg_raw:
+            check_args += ["--max-regression-pct", max_reg_raw]
+        if waivers_raw:
+            check_args += ["--waivers", waivers_raw]
+        for wi in waiver_items:
+            check_args += ["--waiver", wi]
+        if diff_out:
+            check_args += ["--diff-out", diff_out]
+        if require_profiles:
+            check_args += ["--require-profiles", require_profiles]
         check_args.append(out_path if out_path else tmp_receipt)
         cmd_check(check_args)
     finally:
@@ -908,7 +1551,7 @@ def cmd_soak(args):
         for k, vals in series.items():
             if not vals:
                 continue
-            spec = thresholds.get(k) or WAVE4_ALL_THRESHOLDS.get(k) or {}
+            spec = thresholds.get(k) or EXTENDED_ALL_THRESHOLDS.get(k) or {}
             bc = breaches_by_metric.get(k, 0)
             summary[k] = {
                 "metric": k,
@@ -966,7 +1609,7 @@ def cmd_soak(args):
                     smp_checks = c_list
 
             eval_thresholds = {k: dict(v) for k, v in thresholds.items()}
-            for k, spec in WAVE4_ALL_THRESHOLDS.items():
+            for k, spec in EXTENDED_ALL_THRESHOLDS.items():
                 if k not in eval_thresholds and k in smp_metrics:
                     eval_thresholds[k] = dict(spec)
 
@@ -1155,6 +1798,8 @@ def cmd_render(args):
     schema = data.get("schema", "")
     if schema == "hanzo.perf-soak.v1":
         md = render_soak_markdown(data)
+    elif schema == "hanzo.perf-diff.v1":
+        md = render_diff_markdown(data)
     elif schema == "hanzo.perf-gate.v1":
         passed, eff_profile, evals, errors = evaluate_receipt(data, "", "")
         md = render_gate_markdown(data, passed, eff_profile, evals, errors, pos[0])
@@ -1172,6 +1817,8 @@ mode = sys.argv[1]
 rest = sys.argv[2:]
 if mode == "check":
     cmd_check(rest)
+elif mode == "diff":
+    cmd_diff(rest)
 elif mode == "run":
     cmd_run(rest)
 elif mode == "digest":

@@ -38,11 +38,27 @@ on:
         type: string
         default: perf-gate-receipt.md
       profile:
-        description: Budget profile to enforce ('baseline' or 'wave4').
+        description: Budget profile to enforce ('baseline', 'zero-idle', 'zero-idle-dgx', or 'wave4').
         type: string
         default: baseline
       thresholds:
-        description: Optional JSON object overriding baseline/wave4 thresholds.
+        description: Optional JSON object overriding baseline/zero-idle/wave4 thresholds.
+        type: string
+        default: ''
+      baseline_receipt:
+        description: Optional path to the last qualified release receipt JSON for release-to-release regression diffing.
+        type: string
+        default: ''
+      max_regression_pct:
+        description: Maximum allowed metric regression percentage against baseline_receipt (default 15).
+        type: string
+        default: '15'
+      waivers:
+        description: Optional JSON object mapping metric names to documented regression waiver justifications.
+        type: string
+        default: ''
+      require_profiles:
+        description: Optional comma-separated pprof kinds to require in profiles[] (cpu,heap,allocs,goroutine,mutex,block or all).
         type: string
         default: ''
       oci_refs:
@@ -90,6 +106,10 @@ jobs:
           GATE_MD: ${{ inputs.markdown }}
           PERFGATE_PROFILE: ${{ inputs.profile }}
           PERFGATE_THRESHOLDS: ${{ inputs.thresholds }}
+          PERFGATE_BASELINE: ${{ inputs.baseline_receipt }}
+          PERFGATE_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
+          PERFGATE_WAIVERS: ${{ inputs.waivers }}
+          PERFGATE_REQUIRE_PROFILES: ${{ inputs.require_profiles }}
           OCI_REFS: ${{ inputs.oci_refs }}
           OCI_PLATFORMS: ${{ inputs.oci_platforms }}
           GOWORK: 'off'
@@ -104,4 +124,19 @@ jobs:
               bash .hanzo-ci-tools/bin/perfgate digest --platforms "$OCI_PLATFORMS" "$ref"
             done
           fi
-          bash .hanzo-ci-tools/bin/perfgate check --profile "$PERFGATE_PROFILE" --md "$GATE_MD" "$GATE_RECEIPT"
+          check_args=(
+            check
+            --profile "$PERFGATE_PROFILE"
+            --md "$GATE_MD"
+          )
+          if [ -n "$PERFGATE_BASELINE" ]; then
+            check_args+=(--baseline "$PERFGATE_BASELINE" --max-regression-pct "$PERFGATE_MAX_REGRESSION_PCT")
+          fi
+          if [ -n "$PERFGATE_WAIVERS" ]; then
+            check_args+=(--waivers "$PERFGATE_WAIVERS")
+          fi
+          if [ -n "$PERFGATE_REQUIRE_PROFILES" ]; then
+            check_args+=(--require-profiles "$PERFGATE_REQUIRE_PROFILES")
+          fi
+          check_args+=("$GATE_RECEIPT")
+          bash .hanzo-ci-tools/bin/perfgate "${check_args[@]}"
