@@ -1,0 +1,131 @@
+# Hanzo Soak Qualification — reusable 24-hour continuous stability qualification
+# workflow invoking `bin/perfgate soak`.
+#
+# Caller (.github/workflows/soak-qualify.yml in any repo):
+#
+#   name: 24h Stability Qualification
+#   on:
+#     schedule:
+#       - cron: '0 2 * * 0'
+#     workflow_dispatch:
+#   jobs:
+#     soak:
+#       uses: hanzoai/ci/.github/workflows/soak-qualify.yml@v2
+#       with:
+#         duration: 24h
+#         interval: 60s
+#         profile: wave4
+#         sample_cmd: bash scripts/soak-sample.sh
+#         fault_cmd: bash scripts/soak-fault.sh
+#         fault_every: '30'
+#
+# Every input is `type: string` with a default so Hanzo Git never substitutes a
+# zero boolean/number, and fork PRs are isolated on `ephemeral-linux-amd64` with
+# `HANZO_CI_TRUSTED == 'false'`.
+name: Hanzo Soak Qualification
+
+on:
+  workflow_call:
+    inputs:
+      duration:
+        description: Target continuous soak duration (e.g. 24h, 4h, 30m).
+        type: string
+        default: 24h
+      interval:
+        description: Sampling interval between probes (e.g. 60s, 30s).
+        type: string
+        default: 60s
+      max_samples:
+        description: Optional hard cap on samples (0 = run full duration).
+        type: string
+        default: '0'
+      profile:
+        description: Budget profile ('baseline' or 'wave4').
+        type: string
+        default: wave4
+      sample_cmd:
+        description: Shell command emitting PERF_METRIC / PERF_CHECK lines or JSON metrics on each tick.
+        type: string
+        default: bash scripts/soak-sample.sh
+      fault_cmd:
+        description: Optional fault-injection hook command executed periodically during the soak.
+        type: string
+        default: ''
+      fault_every:
+        description: Run fault_cmd every N samples when fault_cmd is non-empty.
+        type: string
+        default: '30'
+      fail_fast:
+        description: Set to 'true' to abort immediately on the first budget breach.
+        type: string
+        default: 'false'
+      thresholds:
+        description: Optional JSON object overriding Wave 4 thresholds.
+        type: string
+        default: ''
+      receipt:
+        description: Output path for the canonical hanzo.perf-soak.v1 JSON receipt.
+        type: string
+        default: soak-receipt.json
+      markdown:
+        description: Output path for the rendered Markdown soak report.
+        type: string
+        default: soak-receipt.md
+      runner:
+        description: Runner label for trusted soak jobs.
+        type: string
+        default: linux-amd64
+
+jobs:
+  soak-qualify:
+    runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || inputs.runner }}
+    timeout-minutes: 1500
+    env:
+      HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout hanzoai/ci tools
+        uses: actions/checkout@v4
+        with:
+          repository: hanzoai/ci
+          path: .hanzo-ci-tools
+          persist-credentials: false
+
+      - name: Run continuous stability soak qualification
+        env:
+          SOAK_DURATION: ${{ inputs.duration }}
+          SOAK_INTERVAL: ${{ inputs.interval }}
+          SOAK_MAX_SAMPLES: ${{ inputs.max_samples }}
+          PERFGATE_PROFILE: ${{ inputs.profile }}
+          PERFGATE_THRESHOLDS: ${{ inputs.thresholds }}
+          SOAK_SAMPLE_CMD: ${{ inputs.sample_cmd }}
+          SOAK_FAULT_CMD: ${{ inputs.fault_cmd }}
+          SOAK_FAULT_EVERY: ${{ inputs.fault_every }}
+          SOAK_FAIL_FAST: ${{ inputs.fail_fast }}
+          SOAK_RECEIPT: ${{ inputs.receipt }}
+          SOAK_MD: ${{ inputs.markdown }}
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          args=(
+            soak
+            "--duration=${SOAK_DURATION}"
+            "--interval=${SOAK_INTERVAL}"
+            "--profile=${PERFGATE_PROFILE}"
+            "--out=${SOAK_RECEIPT}"
+            "--md=${SOAK_MD}"
+          )
+          if [ "${SOAK_MAX_SAMPLES}" != "0" ] && [ -n "${SOAK_MAX_SAMPLES}" ]; then
+            args+=("--max-samples=${SOAK_MAX_SAMPLES}")
+          fi
+          if [ -n "${SOAK_FAULT_CMD}" ]; then
+            args+=("--fault-cmd=${SOAK_FAULT_CMD}" "--fault-every=${SOAK_FAULT_EVERY}")
+          fi
+          if [ "${SOAK_FAIL_FAST}" = "true" ]; then
+            args+=("--fail-fast")
+          fi
+          bash .hanzo-ci-tools/bin/perfgate "${args[@]}" -- bash -c "$SOAK_SAMPLE_CMD"

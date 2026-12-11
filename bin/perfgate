@@ -1,28 +1,45 @@
 #!/usr/bin/env bash
-# bin/perfgate — Reusable Hanzo Factory / CI performance & stability regression gate.
+# bin/perfgate — Reusable Hanzo Factory / CI Wave 4 performance, stability,
+# continuous optimization, multi-arch OCI digest, and 24h soak qualification gate.
 #
-# Validates or executes a repo's performance regression suite and enforces the
-# Wave 4 baseline thresholds fail-closed:
-#   - idle_cpu_millicores       <= 100   (<=100m idle CPU budget)
-#   - idle_pg_conns             <= 32    (<=32 idle PG connections)
-#   - full_tenant_polling_scans <= 0     (0 full-tenant polling scans)
-#   - local_health_p95_ms       <= 10    (<=10ms local /v1/health p95)
+# Baseline Wave 4 thresholds (always enforced fail-closed):
+#   - idle_cpu_millicores          <= 100   m
+#   - idle_pg_conns                <= 32    conns
+#   - full_tenant_polling_scans    <= 0     scans
+#   - local_health_p95_ms          <= 10    ms
 #
-# Modes:
-#   bin/perfgate check [--thresholds <json>] <receipt.json>
-#     Validate an existing hanzo.perf-gate.v1 JSON receipt against thresholds.
+# Full Wave 4 profile (--profile wave4, or enforced whenever emitted):
+#   - idle_cpu_sec_per_60s         <= 3.0   s/60s   (idle CPU budget)
+#   - loaded_cpu_millicores        <= 2000  m
+#   - tasks_idle_alloc_mb_per_60s  <= 50.0  MB/60s  (tasks idle alloc budget)
+#   - heap_inuse_mb                <= 512   MB      (pprof heap budget)
+#   - mutex_contention_delay_ms    <= 50    ms      (pprof mutex budget)
+#   - pg_total_conns               <= 64    conns   (total PG connection ceiling)
+#   - pg_pss_mb                    <= 1024  MB      (PostgreSQL PSS memory budget)
+#   - tasks_claim_p95_ms           <= 25    ms      (Tasks claim latency)
+#   - tasks_throughput_ops_sec     >= 100   ops/s   (Tasks throughput floor)
+#   - retry_amplification_factor   <= 3.0   x       (Retry amplification cap)
+#   - Required checks (--profile wave4):
+#       storage_pressure_fault, retry_amplification_fault, tenant_isolation,
+#       quasar_failover, native_lifecycle, k8s_lifecycle, oci_digest_verification
+#   - Required artifacts (--profile wave4): pprof profiles[] + verified oci_images[]
 #
-#   bin/perfgate run [--out <receipt.json>] [--thresholds <json>] -- <cmd...>
-#     Run <cmd...>, collect either a JSON receipt on stdout or PERF_METRIC JSON
-#     lines from stdout/stderr, verify all baseline thresholds, emit a canonical
-#     hanzo.perf-gate.v1 receipt, and exit non-zero on any failure or breach.
+# Subcommands:
+#   bin/perfgate check [--profile baseline|wave4] [--thresholds <json>] [--md <out.md>] <receipt.json>
+#   bin/perfgate run   [--profile baseline|wave4] [--out <out.json>] [--md <out.md>] [--thresholds <json>] -- <cmd...>
+#   bin/perfgate soak  [--duration=24h] [--interval=60s] [--max-samples=N] [--profile baseline|wave4]
+#                      [--thresholds <json>] [--fault-cmd <cmd>] [--fault-every=N] [--fail-fast]
+#                      [--out <soak.json>] [--md <soak.md>] -- <sample-cmd...>
+#   bin/perfgate digest [--platforms linux/amd64,linux/arm64] [--manifest-file <path>]
+#                       [--allow-mutable] [--out <json>] <image-ref>
+#   bin/perfgate render [--out <out.md>] <receipt.json>
 #
-# Any missing required metric, failed suite, malformed JSON, or threshold breach
-# fails closed (exit 1).
+# Any missing required metric/check, failed suite, malformed JSON, digest
+# mismatch, or budget breach fails closed (exit 1).
 set -euo pipefail
 
 usage() {
-	sed -n '2,23p' "$0"
+	sed -n '2,39p' "$0"
 }
 
 if [ $# -lt 1 ]; then
@@ -38,259 +55,1132 @@ case "$MODE" in
 	usage
 	exit 0
 	;;
-check | run) ;;
+check | run | soak | digest | render) ;;
 *)
-	echo "perfgate: unknown subcommand: $MODE (want check or run)" >&2
+	echo "perfgate: unknown subcommand: $MODE (want check, run, soak, digest, or render)" >&2
 	exit 2
 	;;
 esac
 
-THRESHOLDS_JSON="${PERFGATE_THRESHOLDS:-}"
-OUT_PATH="${PERFGATE_RECEIPT:-}"
+exec python3 - "$MODE" "$@" <<'PY'
+import datetime
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 
-while [ $# -gt 0 ]; do
-	case "$1" in
-	--thresholds)
-		THRESHOLDS_JSON="${2:?--thresholds requires a JSON object}"
-		shift 2
-		;;
-	--thresholds=*)
-		THRESHOLDS_JSON="${1#--thresholds=}"
-		shift
-		;;
-	--out)
-		OUT_PATH="${2:?--out requires a path}"
-		shift 2
-		;;
-	--out=*)
-		OUT_PATH="${1#--out=}"
-		shift
-		;;
-	--)
-		shift
-		break
-		;;
-	-*)
-		echo "perfgate: unknown option: $1" >&2
-		exit 2
-		;;
-	*)
-		break
-		;;
-	esac
-done
-
-if [ "$MODE" = "check" ]; then
-	RECEIPT_IN="${1:?perfgate check requires <receipt.json>}"
-	if [ ! -f "$RECEIPT_IN" ]; then
-		echo "::error::perfgate: receipt file not found: $RECEIPT_IN" >&2
-		exit 1
-	fi
-	exec python3 - "$RECEIPT_IN" "$THRESHOLDS_JSON" <<'PY'
-import json, os, sys
-
-receipt_path, thresholds_raw = sys.argv[1], sys.argv[2]
-
-DEFAULT_THRESHOLDS = {
-    "idle_cpu_millicores":       {"max": 100.0, "unit": "m"},
-    "idle_pg_conns":             {"max": 32.0,  "unit": "conns"},
-    "full_tenant_polling_scans": {"max": 0.0,   "unit": "scans"},
-    "local_health_p95_ms":       {"max": 10.0,  "unit": "ms"},
+BASELINE_THRESHOLDS = {
+    "idle_cpu_millicores":       {"max": 100.0,  "unit": "m"},
+    "idle_pg_conns":             {"max": 32.0,   "unit": "conns"},
+    "full_tenant_polling_scans": {"max": 0.0,    "unit": "scans"},
+    "local_health_p95_ms":       {"max": 10.0,   "unit": "ms"},
 }
 
-thresholds = {k: dict(v) for k, v in DEFAULT_THRESHOLDS.items()}
-if thresholds_raw.strip():
-    try:
-        overrides = json.loads(thresholds_raw)
-    except json.JSONDecodeError as e:
-        print(f"::error::perfgate: invalid --thresholds JSON: {e}", file=sys.stderr)
+WAVE4_EXTRA_THRESHOLDS = {
+    "idle_cpu_sec_per_60s":        {"max": 3.0,    "unit": "s/60s"},
+    "loaded_cpu_millicores":       {"max": 2000.0, "unit": "m"},
+    "tasks_idle_alloc_mb_per_60s": {"max": 50.0,   "unit": "MB/60s"},
+    "heap_inuse_mb":               {"max": 512.0,  "unit": "MB"},
+    "mutex_contention_delay_ms":   {"max": 50.0,   "unit": "ms"},
+    "pg_total_conns":              {"max": 64.0,   "unit": "conns"},
+    "pg_pss_mb":                   {"max": 1024.0, "unit": "MB"},
+    "tasks_claim_p95_ms":          {"max": 25.0,   "unit": "ms"},
+    "tasks_throughput_ops_sec":    {"min": 100.0,  "unit": "ops/s"},
+    "retry_amplification_factor":  {"max": 3.0,    "unit": "x"},
+}
+
+WAVE4_ALL_THRESHOLDS = {**BASELINE_THRESHOLDS, **WAVE4_EXTRA_THRESHOLDS}
+
+WAVE4_REQUIRED_CHECKS = [
+    "storage_pressure_fault",
+    "retry_amplification_fault",
+    "tenant_isolation",
+    "quasar_failover",
+    "native_lifecycle",
+    "k8s_lifecycle",
+    "oci_digest_verification",
+]
+
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+DUR_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)")
+
+
+def utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_duration_seconds(raw: str) -> float:
+    s = raw.strip().lower()
+    if not s:
+        raise ValueError("empty duration")
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    pos = 0
+    total = 0.0
+    mult = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    for m in DUR_TOKEN_RE.finditer(s):
+        if m.start() != pos:
+            raise ValueError(f"invalid duration {raw!r}")
+        total += float(m.group(1)) * mult[m.group(2)]
+        pos = m.end()
+    if pos != len(s) or total <= 0:
+        raise ValueError(f"invalid duration {raw!r}")
+    return total
+
+
+def format_budget(spec: dict) -> str:
+    unit = spec.get("unit", "")
+    parts = []
+    if spec.get("min") is not None:
+        parts.append(f">= {spec['min']:g}{unit}")
+    if spec.get("max") is not None:
+        parts.append(f"<= {spec['max']:g}{unit}")
+    return " and ".join(parts) if parts else "unbounded"
+
+
+def resolve_thresholds(profile: str, overrides_raw: str) -> dict:
+    p = (profile or "baseline").strip().lower()
+    if p == "baseline":
+        base = {k: dict(v) for k, v in BASELINE_THRESHOLDS.items()}
+    elif p == "wave4":
+        base = {k: dict(v) for k, v in WAVE4_ALL_THRESHOLDS.items()}
+    else:
+        print(f"::error::perfgate: unknown --profile {profile!r} (want baseline or wave4)", file=sys.stderr)
         sys.exit(2)
-    if not isinstance(overrides, dict):
-        print("::error::perfgate: --thresholds must be a JSON object", file=sys.stderr)
-        sys.exit(2)
-    for k, v in overrides.items():
-        if isinstance(v, (int, float)):
-            thresholds[k] = {"max": float(v), "unit": thresholds.get(k, {}).get("unit", "")}
-        elif isinstance(v, dict) and "max" in v:
-            thresholds[k] = {"max": float(v["max"]), "unit": str(v.get("unit", thresholds.get(k, {}).get("unit", "")))}
-        else:
-            print(f"::error::perfgate: invalid threshold spec for {k!r}", file=sys.stderr)
+
+    if overrides_raw and overrides_raw.strip():
+        try:
+            overrides = json.loads(overrides_raw)
+        except json.JSONDecodeError as e:
+            print(f"::error::perfgate: invalid --thresholds JSON: {e}", file=sys.stderr)
             sys.exit(2)
-
-try:
-    with open(receipt_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except Exception as e:
-    print(f"::error::perfgate: malformed receipt JSON in {receipt_path}: {e}", file=sys.stderr)
-    sys.exit(1)
-
-if not isinstance(data, dict):
-    print(f"::error::perfgate: receipt root must be a JSON object, got {type(data).__name__}", file=sys.stderr)
-    sys.exit(1)
-
-errors = []
-if data.get("schema") != "hanzo.perf-gate.v1":
-    errors.append(f"unexpected schema {data.get('schema')!r}, want 'hanzo.perf-gate.v1'")
-
-suites = data.get("suites")
-if not isinstance(suites, list) or len(suites) == 0:
-    errors.append("receipt carries no suites — refusing to pass over nothing")
-else:
-    for s in suites:
-        if not isinstance(s, dict):
-            errors.append("malformed suite entry in receipt")
-            continue
-        if s.get("status") != "pass":
-            errors.append(f"suite {s.get('name', '<unnamed>')} failed (status={s.get('status')!r}, exit={s.get('exit_code')})")
-
-if data.get("passed") is not True:
-    errors.append(f"receipt passed={data.get('passed')!r}, want true")
-
-# Collect observed metric values from either `thresholds.<k>.observed` or `metrics[]`.
-observed = {}
-raw_thresholds = data.get("thresholds")
-if isinstance(raw_thresholds, dict):
-    for k, v in raw_thresholds.items():
-        if isinstance(v, dict) and v.get("observed") is not None:
-            try:
-                observed[k] = float(v["observed"])
-            except (TypeError, ValueError):
-                pass
-raw_metrics = data.get("metrics")
-if isinstance(raw_metrics, list):
-    for m in raw_metrics:
-        if isinstance(m, dict) and isinstance(m.get("metric"), str) and m.get("value") is not None:
-            try:
-                observed[m["metric"]] = float(m["value"])
-            except (TypeError, ValueError):
-                pass
-
-for name, spec in thresholds.items():
-    max_val = spec["max"]
-    unit = spec["unit"]
-    if name not in observed:
-        errors.append(f"missing required metric {name!r} (budget <= {max_val}{unit})")
-        continue
-    val = observed[name]
-    if val > max_val:
-        errors.append(f"metric {name}={val}{unit} exceeds budget <= {max_val}{unit}")
-
-summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
-if summary:
-    with open(summary, "a", encoding="utf-8") as sf:
-        sf.write("### Hanzo CI Perf Gate Verification\n\n")
-        sf.write(f"- **Receipt:** `{receipt_path}`\n")
-        sf.write(f"- **Verdict:** {'PASS' if not errors else 'FAIL'}\n\n")
-        sf.write("| Metric | Observed | Budget | Verdict |\n|---|---:|---:|---|\n")
-        for name, spec in thresholds.items():
-            u = spec["unit"]
-            if name not in observed:
-                sf.write(f"| `{name}` | MISSING | <= {spec['max']}{u} | FAIL |\n")
+        if not isinstance(overrides, dict):
+            print("::error::perfgate: --thresholds must be a JSON object", file=sys.stderr)
+            sys.exit(2)
+        for k, v in overrides.items():
+            default_unit = WAVE4_ALL_THRESHOLDS.get(k, {}).get("unit", "")
+            if isinstance(v, (int, float)):
+                base[k] = {"max": float(v), "unit": default_unit}
+            elif isinstance(v, dict) and ("max" in v or "min" in v):
+                spec = {"unit": str(v.get("unit", default_unit))}
+                if v.get("max") is not None:
+                    spec["max"] = float(v["max"])
+                if v.get("min") is not None:
+                    spec["min"] = float(v["min"])
+                base[k] = spec
             else:
-                v = observed[name]
-                sf.write(f"| `{name}` | {v}{u} | <= {spec['max']}{u} | {'PASS' if v <= spec['max'] else 'FAIL'} |\n")
+                print(f"::error::perfgate: invalid threshold spec for {k!r}", file=sys.stderr)
+                sys.exit(2)
+    return base
 
-if errors:
-    for err in errors:
-        print(f"::error::perfgate: {err}", file=sys.stderr)
-    sys.exit(1)
 
-print(f"OK: perfgate verified {len(suites)} suite(s) and {len(thresholds)} baseline threshold(s)")
-PY
-fi
-
-# MODE == run
-if [ $# -lt 1 ]; then
-	echo "perfgate run: missing command after --" >&2
-	exit 2
-fi
-
-TMPDIR_PG="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_PG"' EXIT
-
-STDOUT_LOG="$TMPDIR_PG/stdout.log"
-STDERR_LOG="$TMPDIR_PG/stderr.log"
-RECEIPT_OUT="$TMPDIR_PG/receipt.json"
-
-start_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
-set +e
-"$@" >"$STDOUT_LOG" 2>"$STDERR_LOG"
-CMD_RC=$?
-set -e
-end_ms="$(python3 -c 'import time; print(int(time.time()*1000))')"
-dur_ms=$((end_ms - start_ms))
-
-COMMIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-
-# If the command emitted a valid hanzo.perf-gate.v1 JSON receipt on stdout, use it
-# directly; otherwise synthesize one from PERF_METRIC lines in stdout+stderr.
-python3 - "$STDOUT_LOG" "$STDERR_LOG" "$CMD_RC" "$dur_ms" "$COMMIT_SHA" "$RECEIPT_OUT" <<'PY'
-import datetime, json, re, sys
-
-stdout_path, stderr_path, rc, dur_ms, commit_sha, out_path = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
-)
-
-stdout_text = open(stdout_path, "r", encoding="utf-8", errors="replace").read()
-stderr_text = open(stderr_path, "r", encoding="utf-8", errors="replace").read()
-
-try:
-    parsed = json.loads(stdout_text)
-    if isinstance(parsed, dict) and parsed.get("schema") == "hanzo.perf-gate.v1":
-        if rc != 0:
-            parsed["passed"] = False
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump(parsed, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        sys.exit(0)
-except json.JSONDecodeError:
-    pass
-
-pat = re.compile(r'PERF_METRIC\s+(\{.*\})')
-metrics = []
-for line in (stdout_text + "\n" + stderr_text).splitlines():
-    m = pat.search(line)
-    if not m:
-        continue
+def write_atomic(path: str, text: str):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".perfgate-", suffix=".tmp", dir=parent)
     try:
-        obj = json.loads(m.group(1))
-        if isinstance(obj, dict):
-            metrics.append(obj)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def extract_observed_metrics(data: dict) -> dict:
+    observed = {}
+    raw_thresholds = data.get("thresholds")
+    if isinstance(raw_thresholds, dict):
+        for k, v in raw_thresholds.items():
+            if isinstance(v, dict) and v.get("observed") is not None:
+                try:
+                    observed[k] = float(v["observed"])
+                except (TypeError, ValueError):
+                    pass
+    raw_metrics = data.get("metrics")
+    if isinstance(raw_metrics, list):
+        for m in raw_metrics:
+            if isinstance(m, dict) and isinstance(m.get("metric"), str) and m.get("value") is not None:
+                try:
+                    observed[m["metric"]] = float(m["value"])
+                except (TypeError, ValueError):
+                    pass
+    elif isinstance(raw_metrics, dict):
+        for k, v in raw_metrics.items():
+            try:
+                observed[str(k)] = float(v)
+            except (TypeError, ValueError):
+                pass
+    return observed
+
+
+def evaluate_receipt(data: dict, profile: str, thresholds_raw: str):
+    if not isinstance(data, dict):
+        return False, "baseline", [], ["receipt root must be a JSON object"]
+
+    eff_profile = (profile or data.get("profile") or "baseline").strip().lower()
+    thresholds = resolve_thresholds(eff_profile, thresholds_raw)
+
+    errors = []
+    if data.get("schema") != "hanzo.perf-gate.v1":
+        errors.append(f"unexpected schema {data.get('schema')!r}, want 'hanzo.perf-gate.v1'")
+
+    suites = data.get("suites")
+    if not isinstance(suites, list) or len(suites) == 0:
+        errors.append("receipt carries no suites — refusing to pass over nothing")
+    else:
+        for s in suites:
+            if not isinstance(s, dict):
+                errors.append("malformed suite entry in receipt")
+                continue
+            if s.get("status") != "pass":
+                errors.append(
+                    f"suite {s.get('name', '<unnamed>')} failed (status={s.get('status')!r}, exit={s.get('exit_code')})"
+                )
+
+    if data.get("passed") is not True:
+        errors.append(f"receipt passed={data.get('passed')!r}, want true")
+
+    observed = extract_observed_metrics(data)
+    # Enforce any known Wave 4 metric present in the receipt even in baseline mode.
+    for k, spec in WAVE4_ALL_THRESHOLDS.items():
+        if k not in thresholds and k in observed:
+            thresholds[k] = dict(spec)
+
+    evals = []
+    for name in sorted(thresholds.keys()):
+        spec = thresholds[name]
+        u = spec.get("unit", "")
+        if name not in observed:
+            reason = f"missing required metric {name!r} ({format_budget(spec)})"
+            errors.append(reason)
+            evals.append({"name": name, "observed": None, "spec": spec, "passed": False, "reason": reason})
+            continue
+        val = observed[name]
+        ok = True
+        reason = ""
+        if math.isnan(val) or math.isinf(val):
+            ok = False
+            reason = f"metric {name} has non-finite value {val}"
+        elif spec.get("max") is not None and val > spec["max"]:
+            ok = False
+            reason = f"metric {name}={val:g}{u} exceeds budget <= {spec['max']:g}{u}"
+        elif spec.get("min") is not None and val < spec["min"]:
+            ok = False
+            reason = f"metric {name}={val:g}{u} below min budget >= {spec['min']:g}{u}"
+        if not ok:
+            errors.append(reason)
+        evals.append({"name": name, "observed": val, "spec": spec, "passed": ok, "reason": reason})
+
+    checks = data.get("checks") or []
+    check_map = {}
+    if isinstance(checks, list):
+        for c in checks:
+            if not isinstance(c, dict):
+                errors.append("malformed check entry in receipt")
+                continue
+            cname = str(c.get("name", "<unnamed>"))
+            check_map[cname] = c
+            if c.get("status") != "pass":
+                errors.append(f"check {cname!r} failed (status={c.get('status')!r}, detail={c.get('detail', '')!r})")
+
+    if eff_profile == "wave4":
+        for req in WAVE4_REQUIRED_CHECKS:
+            if req not in check_map:
+                errors.append(f"missing required wave4 check {req!r}")
+        profiles = data.get("profiles")
+        if not isinstance(profiles, list) or len(profiles) == 0:
+            errors.append("missing pprof profiles inventory in wave4 receipt")
+        oci_images = data.get("oci_images")
+        if not isinstance(oci_images, list) or len(oci_images) == 0:
+            errors.append("missing oci_images multi-arch digest verification records in wave4 receipt")
+
+    oci_images = data.get("oci_images") or []
+    if isinstance(oci_images, list):
+        for img in oci_images:
+            if not isinstance(img, dict):
+                errors.append("malformed oci_images entry")
+                continue
+            if img.get("passed") is not True:
+                errors.append(f"oci digest verification failed for {img.get('ref')!r}: {img.get('error', 'failed')}")
+            ref = str(img.get("ref", ""))
+            dig = str(img.get("digest", ""))
+            ref_dig = ref.split("@", 1)[1] if "@" in ref else ""
+            if not (DIGEST_RE.match(ref_dig) or DIGEST_RE.match(dig)):
+                errors.append(f"oci image {ref!r} lacks immutable sha256 digest")
+
+    return len(errors) == 0, eff_profile, evals, errors
+
+
+def render_gate_markdown(data: dict, passed: bool, profile: str, evals: list, errors: list, receipt_path: str = "") -> str:
+    lines = ["## Hanzo CI Performance & Stability Gate Receipt", ""]
+    if receipt_path:
+        lines.append(f"- **Receipt:** `{receipt_path}`")
+    lines.append(f"- **Schema:** `{data.get('schema', 'unknown')}`")
+    lines.append(f"- **Profile:** `{profile}`")
+    if data.get("commit"):
+        lines.append(f"- **Commit:** `{data['commit']}`")
+    lines.append(f"- **Verdict:** **{'PASS' if passed else 'FAIL'}**")
+    lines.append("")
+    lines.append("### Budget Metrics")
+    lines.append("")
+    lines.append("| Metric | Observed | Budget | Verdict |")
+    lines.append("|---|---:|---:|---|")
+    for ev in evals:
+        u = ev["spec"].get("unit", "")
+        obs = "MISSING" if ev["observed"] is None else f"{ev['observed']:g}{u}"
+        lines.append(f"| `{ev['name']}` | {obs} | {format_budget(ev['spec'])} | {'PASS' if ev['passed'] else 'FAIL'} |")
+
+    checks = data.get("checks") or []
+    if checks:
+        lines += ["", "### Verification Gates", "", "| Check | Status | Detail |", "|---|---|---|"]
+        for c in checks:
+            lines.append(f"| `{c.get('name', '')}` | {str(c.get('status', '')).upper()} | {c.get('detail', '')} |")
+
+    profiles = data.get("profiles") or []
+    if profiles:
+        lines += ["", "### Captured Profiles (pprof)", "", "| Kind | Path | Summary |", "|---|---|---|"]
+        for p in profiles:
+            lines.append(f"| `{p.get('kind', '')}` | `{p.get('path', '')}` | {p.get('summary', '')} |")
+
+    oci_images = data.get("oci_images") or []
+    if oci_images:
+        lines += ["", "### Multi-Arch Immutable OCI Digests", "", "| Image Ref | Digest | Platforms | Verdict |", "|---|---|---|---|"]
+        for img in oci_images:
+            plats = ",".join(img.get("platforms") or [])
+            lines.append(
+                f"| `{img.get('ref', '')}` | `{img.get('digest', '')}` | `{plats}` | {'PASS' if img.get('passed') else 'FAIL'} |"
+            )
+
+    if errors:
+        lines += ["", "### Failures", ""]
+        for e in errors:
+            lines.append(f"- {e}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_soak_markdown(sr: dict) -> str:
+    lines = [
+        "## Hanzo Continuous Stability Qualification (Soak) Receipt",
+        "",
+        f"- **Schema:** `{sr.get('schema', 'hanzo.perf-soak.v1')}`",
+        f"- **Profile:** `{sr.get('profile', 'baseline')}`",
+    ]
+    if sr.get("commit"):
+        lines.append(f"- **Commit:** `{sr['commit']}`")
+    lines.append(
+        f"- **Window:** `{sr.get('started_at', '')}` -> `{sr.get('completed_at', '')}` "
+        f"(target `{sr.get('target_duration', '')}`, actual `{sr.get('actual_seconds', 0):.3f}s`, interval `{sr.get('interval', '')}`)"
+    )
+    lines.append(
+        f"- **Samples:** {sr.get('samples_collected', 0)} | **Faults Injected:** {sr.get('faults_injected', 0)} "
+        f"(failed: {sr.get('faults_failed', 0)}) | **Breaches:** {sr.get('breach_count', 0)} | **Interrupted:** {sr.get('interrupted', False)}"
+    )
+    lines.append(f"- **Verdict:** **{'PASS' if sr.get('passed') else 'FAIL'}**")
+    lines.append("")
+
+    summary = sr.get("summary") or {}
+    if summary:
+        lines += [
+            "### Metric Aggregates",
+            "",
+            "| Metric | Samples | Min | p50 | p95 | Max | Last | Budget | Breaches | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for k in sorted(summary.keys()):
+            s = summary[k]
+            u = s.get("unit", "")
+            lines.append(
+                f"| `{k}` | {s['count']} | {s['min']:g}{u} | {s['p50']:g}{u} | {s['p95']:g}{u} | "
+                f"{s['max']:g}{u} | {s['last']:g}{u} | {s.get('budget', '')} | {s.get('breaches', 0)} | "
+                f"{'PASS' if s.get('passed') else 'FAIL'} |"
+            )
+
+    faults = sr.get("fault_events") or []
+    if faults:
+        lines += ["", "### Fault-Injection Events", "", "| Sample | Timestamp | Duration (ms) | Status | Error |", "|---:|---|---:|---|---|"]
+        for ev in faults:
+            lines.append(
+                f"| {ev.get('sample_index')} | `{ev.get('timestamp')}` | {ev.get('duration_ms', 0)} | "
+                f"{str(ev.get('status', '')).upper()} | {ev.get('error', '')} |"
+            )
+
+    breaches = sr.get("breaches") or []
+    if breaches:
+        lines += ["", "### Breaches", ""]
+        for br in breaches:
+            lines.append(f"- Sample #{br.get('sample_index')} (`{br.get('timestamp')}`): {br.get('reason')}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def parse_stream_artifacts(text: str):
+    metrics = []
+    checks = []
+    profiles = []
+    oci_images = []
+    patterns = [
+        (re.compile(r"PERF_METRIC\s+(\{.*\})"), metrics),
+        (re.compile(r"PERF_CHECK\s+(\{.*\})"), checks),
+        (re.compile(r"PERF_PROFILE\s+(\{.*\})"), profiles),
+        (re.compile(r"PERF_OCI\s+(\{.*\})"), oci_images),
+    ]
+    for line in text.splitlines():
+        for pat, bucket in patterns:
+            m = pat.search(line)
+            if not m:
+                continue
+            try:
+                obj = json.loads(m.group(1))
+                if isinstance(obj, dict):
+                    bucket.append(obj)
+            except json.JSONDecodeError:
+                pass
+    return metrics, checks, profiles, oci_images
+
+
+def normalize_platform(p: str) -> str:
+    p = p.strip().lower()
+    if p == "linux/arm64/v8":
+        return "linux/arm64"
+    return p
+
+
+def verify_oci_digest(ref: str, raw_bytes: bytes, expected_platforms: list, require_immutable: bool) -> dict:
+    want = sorted({normalize_platform(p) for p in expected_platforms if p.strip()})
+    rec = {
+        "ref": ref.strip(),
+        "digest": "",
+        "expected_platforms": want,
+        "platforms": [],
+        "child_digests": {},
+        "passed": False,
+        "error": "",
+    }
+    if not rec["ref"]:
+        rec["error"] = "empty image reference"
+        return rec
+    if not raw_bytes:
+        rec["error"] = "empty OCI manifest payload"
+        return rec
+
+    computed = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+    rec["digest"] = computed
+
+    if "@" in rec["ref"]:
+        pinned = rec["ref"].split("@", 1)[1].strip()
+        if not DIGEST_RE.match(pinned):
+            rec["error"] = f"malformed digest in ref {rec['ref']!r}"
+            return rec
+        if pinned != computed:
+            rec["error"] = f"digest mismatch: ref pins {pinned} but manifest hashes to {computed}"
+            return rec
+    elif require_immutable:
+        rec["error"] = f"mutable image reference {rec['ref']!r} refused: must pin @sha256:<64-hex>"
+        return rec
+
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as e:
+        rec["error"] = f"malformed OCI manifest JSON: {e}"
+        return rec
+
+    manifests = doc.get("manifests") if isinstance(doc, dict) else None
+    if not isinstance(manifests, list) or len(manifests) == 0:
+        rec["error"] = "manifest is not a multi-arch OCI image index (no .manifests array)"
+        return rec
+
+    got = set()
+    for m in manifests:
+        if not isinstance(m, dict):
+            continue
+        plat = m.get("platform")
+        if not isinstance(plat, dict):
+            continue
+        os_name = str(plat.get("os", "")).strip().lower()
+        arch = str(plat.get("architecture", "")).strip().lower()
+        if not os_name or os_name == "unknown" or not arch or arch == "unknown":
+            continue
+        pstr = f"{os_name}/{arch}"
+        variant = str(plat.get("variant", "")).strip().lower()
+        if variant:
+            pstr += f"/{variant}"
+        pstr = normalize_platform(pstr)
+        cdig = str(m.get("digest", "")).strip()
+        if not DIGEST_RE.match(cdig):
+            rec["error"] = f"child manifest for platform {pstr} has invalid digest {cdig!r}"
+            return rec
+        got.add(pstr)
+        rec["child_digests"][pstr] = cdig
+
+    rec["platforms"] = sorted(got)
+    missing = [w for w in want if w not in got]
+    if missing:
+        rec["error"] = f"missing required platforms [{','.join(missing)}] (got [{','.join(rec['platforms'])}])"
+        return rec
+
+    rec["passed"] = True
+    return rec
+
+
+def cmd_check(args):
+    thresholds_raw = os.environ.get("PERFGATE_THRESHOLDS", "")
+    profile = os.environ.get("PERFGATE_PROFILE", "")
+    md_out = os.environ.get("PERFGATE_MD", "")
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--thresholds":
+            thresholds_raw = args[i + 1]; i += 2
+        elif a.startswith("--thresholds="):
+            thresholds_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--profile":
+            profile = args[i + 1]; i += 2
+        elif a.startswith("--profile="):
+            profile = a.split("=", 1)[1]; i += 1
+        elif a == "--md":
+            md_out = args[i + 1]; i += 2
+        elif a.startswith("--md="):
+            md_out = a.split("=", 1)[1]; i += 1
+        elif a.startswith("-"):
+            print(f"perfgate check: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            pos.append(a); i += 1
+
+    if not pos:
+        print("perfgate check requires <receipt.json>", file=sys.stderr)
+        sys.exit(2)
+    receipt_path = pos[0]
+    if not os.path.isfile(receipt_path):
+        print(f"::error::perfgate: receipt file not found: {receipt_path}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        with open(receipt_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as e:
+        print(f"::error::perfgate: malformed receipt JSON in {receipt_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    passed, eff_profile, evals, errors = evaluate_receipt(data, profile, thresholds_raw)
+    md = render_gate_markdown(data, passed, eff_profile, evals, errors, receipt_path)
+
+    if md_out:
+        write_atomic(md_out, md)
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as sf:
+            sf.write(md)
+
+    if not passed:
+        for err in errors:
+            print(f"::error::perfgate: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    suites_cnt = len(data.get("suites") or [])
+    print(f"OK: perfgate ({eff_profile}) verified {suites_cnt} suite(s) and {len(evals)} threshold(s)")
+
+
+def cmd_run(args):
+    thresholds_raw = os.environ.get("PERFGATE_THRESHOLDS", "")
+    profile = os.environ.get("PERFGATE_PROFILE", "")
+    out_path = os.environ.get("PERFGATE_RECEIPT", "")
+    md_out = os.environ.get("PERFGATE_MD", "")
+    cmd = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--thresholds":
+            thresholds_raw = args[i + 1]; i += 2
+        elif a.startswith("--thresholds="):
+            thresholds_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--profile":
+            profile = args[i + 1]; i += 2
+        elif a.startswith("--profile="):
+            profile = a.split("=", 1)[1]; i += 1
+        elif a == "--out":
+            out_path = args[i + 1]; i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]; i += 1
+        elif a == "--md":
+            md_out = args[i + 1]; i += 2
+        elif a.startswith("--md="):
+            md_out = a.split("=", 1)[1]; i += 1
+        elif a == "--":
+            cmd = args[i + 1:]
+            break
+        elif a.startswith("-"):
+            print(f"perfgate run: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            cmd = args[i:]
+            break
+
+    if not cmd:
+        print("perfgate run: missing command after --", file=sys.stderr)
+        sys.exit(2)
+
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    dur_ms = int((time.monotonic() - t0) * 1000)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+
+    try:
+        commit_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        commit_sha = "unknown"
+
+    receipt = None
+    try:
+        parsed = json.loads(proc.stdout)
+        if isinstance(parsed, dict) and parsed.get("schema") == "hanzo.perf-gate.v1":
+            if proc.returncode != 0:
+                parsed["passed"] = False
+            if profile and not parsed.get("profile"):
+                parsed["profile"] = profile
+            receipt = parsed
     except json.JSONDecodeError:
-        continue
+        pass
 
-receipt = {
-    "schema": "hanzo.perf-gate.v1",
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "commit": commit_sha,
-    "race_enabled": True,
-    "passed": rc == 0,
-    "suites": [
-        {
-            "name": "command",
-            "status": "pass" if rc == 0 else "fail",
-            "exit_code": rc,
-            "duration_ms": dur_ms,
+    if receipt is None:
+        metrics, checks, profiles, oci_images = parse_stream_artifacts(proc.stdout + "\n" + proc.stderr)
+        receipt = {
+            "schema": "hanzo.perf-gate.v1",
+            "profile": profile or "baseline",
+            "generated_at": utc_now_iso(),
+            "commit": commit_sha,
+            "race_enabled": True,
+            "passed": proc.returncode == 0,
+            "suites": [
+                {
+                    "name": "command",
+                    "status": "pass" if proc.returncode == 0 else "fail",
+                    "exit_code": proc.returncode,
+                    "duration_ms": dur_ms,
+                }
+            ],
+            "metrics": metrics,
         }
-    ],
-    "metrics": metrics,
-}
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(receipt, fh, indent=2, sort_keys=True)
-    fh.write("\n")
+        if checks:
+            receipt["checks"] = checks
+        if profiles:
+            receipt["profiles"] = profiles
+        if oci_images:
+            receipt["oci_images"] = oci_images
+
+    with tempfile.NamedTemporaryFile("w", prefix="perfgate-", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(receipt, tf, indent=2, sort_keys=True)
+        tf.write("\n")
+        tmp_receipt = tf.name
+
+    try:
+        if out_path:
+            write_atomic(out_path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        check_args = []
+        if profile:
+            check_args += ["--profile", profile]
+        if thresholds_raw:
+            check_args += ["--thresholds", thresholds_raw]
+        if md_out:
+            check_args += ["--md", md_out]
+        check_args.append(out_path if out_path else tmp_receipt)
+        cmd_check(check_args)
+    finally:
+        try:
+            os.unlink(tmp_receipt)
+        except OSError:
+            pass
+
+
+def cmd_digest(args):
+    platforms_raw = "linux/amd64,linux/arm64"
+    manifest_file = ""
+    allow_mutable = False
+    out_path = ""
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--platforms":
+            platforms_raw = args[i + 1]; i += 2
+        elif a.startswith("--platforms="):
+            platforms_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--manifest-file":
+            manifest_file = args[i + 1]; i += 2
+        elif a.startswith("--manifest-file="):
+            manifest_file = a.split("=", 1)[1]; i += 1
+        elif a == "--allow-mutable":
+            allow_mutable = True; i += 1
+        elif a == "--out":
+            out_path = args[i + 1]; i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]; i += 1
+        elif a.startswith("-"):
+            print(f"perfgate digest: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            pos.append(a); i += 1
+
+    if not pos:
+        print("perfgate digest requires <image-ref>", file=sys.stderr)
+        sys.exit(2)
+    ref = pos[0]
+    platforms = [p.strip() for p in platforms_raw.split(",") if p.strip()]
+
+    raw_bytes = b""
+    if manifest_file:
+        try:
+            with open(manifest_file, "rb") as fh:
+                raw_bytes = fh.read()
+        except Exception as e:
+            print(f"::error::perfgate digest: cannot read {manifest_file}: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        for reader in (["crane", "manifest", ref], ["docker", "buildx", "imagetools", "inspect", ref, "--raw"]):
+            try:
+                p = subprocess.run(reader, capture_output=True)
+                if p.returncode == 0 and p.stdout:
+                    raw_bytes = p.stdout
+                    break
+            except FileNotFoundError:
+                continue
+
+    rec = verify_oci_digest(ref, raw_bytes, platforms, not allow_mutable)
+    payload = json.dumps(rec, indent=2, sort_keys=True) + "\n"
+    if out_path:
+        write_atomic(out_path, payload)
+    print(f"PERF_OCI {json.dumps(rec, sort_keys=True)}")
+    if not rec["passed"]:
+        print(f"::error::perfgate digest: {rec['error']}", file=sys.stderr)
+        sys.exit(1)
+
+
+def percentile(vals: list, p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    idx = max(0, min(len(s) - 1, int(math.ceil(p * len(s))) - 1))
+    return s[idx]
+
+
+def cmd_soak(args):
+    duration_raw = os.environ.get("PERFGATE_SOAK_DURATION", "24h")
+    interval_raw = os.environ.get("PERFGATE_SOAK_INTERVAL", "60s")
+    max_samples = int(os.environ.get("PERFGATE_SOAK_MAX_SAMPLES", "0"))
+    profile = os.environ.get("PERFGATE_PROFILE", "baseline")
+    thresholds_raw = os.environ.get("PERFGATE_THRESHOLDS", "")
+    fault_cmd = os.environ.get("PERFGATE_FAULT_CMD", "")
+    fault_every = int(os.environ.get("PERFGATE_FAULT_EVERY", "0"))
+    fail_fast = False
+    out_path = os.environ.get("PERFGATE_SOAK_RECEIPT", "")
+    md_out = os.environ.get("PERFGATE_SOAK_MD", "")
+    sample_cmd = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--duration":
+            duration_raw = args[i + 1]; i += 2
+        elif a.startswith("--duration="):
+            duration_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--interval":
+            interval_raw = args[i + 1]; i += 2
+        elif a.startswith("--interval="):
+            interval_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--max-samples":
+            max_samples = int(args[i + 1]); i += 2
+        elif a.startswith("--max-samples="):
+            max_samples = int(a.split("=", 1)[1]); i += 1
+        elif a == "--profile":
+            profile = args[i + 1]; i += 2
+        elif a.startswith("--profile="):
+            profile = a.split("=", 1)[1]; i += 1
+        elif a == "--thresholds":
+            thresholds_raw = args[i + 1]; i += 2
+        elif a.startswith("--thresholds="):
+            thresholds_raw = a.split("=", 1)[1]; i += 1
+        elif a == "--fault-cmd":
+            fault_cmd = args[i + 1]; i += 2
+        elif a.startswith("--fault-cmd="):
+            fault_cmd = a.split("=", 1)[1]; i += 1
+        elif a == "--fault-every":
+            fault_every = int(args[i + 1]); i += 2
+        elif a.startswith("--fault-every="):
+            fault_every = int(a.split("=", 1)[1]); i += 1
+        elif a == "--fail-fast":
+            fail_fast = True; i += 1
+        elif a == "--out":
+            out_path = args[i + 1]; i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]; i += 1
+        elif a == "--md":
+            md_out = args[i + 1]; i += 2
+        elif a.startswith("--md="):
+            md_out = a.split("=", 1)[1]; i += 1
+        elif a == "--":
+            sample_cmd = args[i + 1:]
+            break
+        elif a.startswith("-"):
+            print(f"perfgate soak: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            sample_cmd = args[i:]
+            break
+
+    if not sample_cmd:
+        print("perfgate soak: missing sample command after --", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        dur_sec = parse_duration_seconds(duration_raw)
+        int_sec = parse_duration_seconds(interval_raw)
+    except ValueError as e:
+        print(f"::error::perfgate soak: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    thresholds = resolve_thresholds(profile, thresholds_raw)
+    if fault_cmd and fault_every <= 0:
+        fault_every = 5
+
+    try:
+        commit_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        commit_sha = "unknown"
+
+    interrupted = {"flag": False}
+
+    def _on_signal(signum, _frame):
+        interrupted["flag"] = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    start_mono = time.monotonic()
+    deadline = start_mono + dur_sec
+    started_at = utc_now_iso()
+
+    receipt = {
+        "schema": "hanzo.perf-soak.v1",
+        "profile": profile,
+        "commit": commit_sha,
+        "started_at": started_at,
+        "completed_at": started_at,
+        "target_duration": duration_raw,
+        "actual_seconds": 0.0,
+        "interval": interval_raw,
+        "samples_collected": 0,
+        "faults_injected": 0,
+        "faults_failed": 0,
+        "breach_count": 0,
+        "interrupted": False,
+        "passed": False,
+        "summary": {},
+        "breaches": [],
+        "fault_events": [],
+        "samples": [],
+    }
+    if max_samples > 0:
+        receipt["samples_target"] = max_samples
+
+    series = {}
+    breaches_by_metric = {}
+
+    def finalize_summary():
+        receipt["completed_at"] = utc_now_iso()
+        receipt["actual_seconds"] = round(time.monotonic() - start_mono, 3)
+        summary = {}
+        for k, vals in series.items():
+            if not vals:
+                continue
+            spec = thresholds.get(k) or WAVE4_ALL_THRESHOLDS.get(k) or {}
+            bc = breaches_by_metric.get(k, 0)
+            summary[k] = {
+                "metric": k,
+                "unit": spec.get("unit", ""),
+                "count": len(vals),
+                "min": min(vals),
+                "p50": percentile(vals, 0.50),
+                "p95": percentile(vals, 0.95),
+                "max": max(vals),
+                "last": vals[-1],
+                "budget": format_budget(spec) if spec else "",
+                "breaches": bc,
+                "passed": bc == 0,
+            }
+        receipt["summary"] = summary
+
+    idx = 0
+    while not interrupted["flag"]:
+        idx += 1
+        t0 = time.monotonic()
+        env = dict(os.environ)
+        env["PERFGATE_SOAK_SAMPLE"] = str(idx)
+        proc = subprocess.run(sample_cmd, capture_output=True, text=True, env=env)
+        sdur_ms = int((time.monotonic() - t0) * 1000)
+        ts = utc_now_iso()
+
+        smp_metrics = {}
+        smp_checks = []
+        smp_breaches = 0
+        smp_err = ""
+
+        if proc.returncode != 0:
+            smp_err = f"sample command exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}"
+            smp_breaches += 1
+            receipt["breaches"].append({"sample_index": idx, "timestamp": ts, "reason": smp_err})
+        else:
+            parsed_obj = None
+            try:
+                parsed_obj = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                pass
+            if isinstance(parsed_obj, dict):
+                smp_metrics = extract_observed_metrics(parsed_obj)
+                if isinstance(parsed_obj.get("checks"), list):
+                    smp_checks = parsed_obj["checks"]
+            if not smp_metrics:
+                m_list, c_list, _, _ = parse_stream_artifacts(proc.stdout + "\n" + proc.stderr)
+                for m in m_list:
+                    if isinstance(m.get("metric"), str) and m.get("value") is not None:
+                        try:
+                            smp_metrics[m["metric"]] = float(m["value"])
+                        except (TypeError, ValueError):
+                            pass
+                if c_list:
+                    smp_checks = c_list
+
+            eval_thresholds = {k: dict(v) for k, v in thresholds.items()}
+            for k, spec in WAVE4_ALL_THRESHOLDS.items():
+                if k not in eval_thresholds and k in smp_metrics:
+                    eval_thresholds[k] = dict(spec)
+
+            for k, v in smp_metrics.items():
+                if not (math.isnan(v) or math.isinf(v)):
+                    series.setdefault(k, []).append(v)
+
+            for name in sorted(eval_thresholds.keys()):
+                spec = eval_thresholds[name]
+                u = spec.get("unit", "")
+                if name not in smp_metrics:
+                    breaches_by_metric[name] = breaches_by_metric.get(name, 0) + 1
+                    smp_breaches += 1
+                    receipt["breaches"].append({
+                        "sample_index": idx,
+                        "timestamp": ts,
+                        "metric": name,
+                        "budget": format_budget(spec),
+                        "reason": f"missing required metric {name!r} ({format_budget(spec)})",
+                    })
+                    continue
+                val = smp_metrics[name]
+                if math.isnan(val) or math.isinf(val):
+                    breaches_by_metric[name] = breaches_by_metric.get(name, 0) + 1
+                    smp_breaches += 1
+                    receipt["breaches"].append({
+                        "sample_index": idx,
+                        "timestamp": ts,
+                        "metric": name,
+                        "budget": format_budget(spec),
+                        "reason": f"metric {name} has non-finite value",
+                    })
+                elif spec.get("max") is not None and val > spec["max"]:
+                    breaches_by_metric[name] = breaches_by_metric.get(name, 0) + 1
+                    smp_breaches += 1
+                    receipt["breaches"].append({
+                        "sample_index": idx,
+                        "timestamp": ts,
+                        "metric": name,
+                        "observed": val,
+                        "budget": format_budget(spec),
+                        "reason": f"metric {name}={val:g}{u} exceeds max budget <= {spec['max']:g}{u}",
+                    })
+                elif spec.get("min") is not None and val < spec["min"]:
+                    breaches_by_metric[name] = breaches_by_metric.get(name, 0) + 1
+                    smp_breaches += 1
+                    receipt["breaches"].append({
+                        "sample_index": idx,
+                        "timestamp": ts,
+                        "metric": name,
+                        "observed": val,
+                        "budget": format_budget(spec),
+                        "reason": f"metric {name}={val:g}{u} below min budget >= {spec['min']:g}{u}",
+                    })
+
+            check_map = {}
+            for c in smp_checks:
+                if isinstance(c, dict):
+                    cname = str(c.get("name", "<unnamed>"))
+                    check_map[cname] = c
+                    if c.get("status") != "pass":
+                        smp_breaches += 1
+                        receipt["breaches"].append({
+                            "sample_index": idx,
+                            "timestamp": ts,
+                            "reason": f"check {cname!r} failed (status={c.get('status')!r})",
+                        })
+            if profile == "wave4":
+                for req in WAVE4_REQUIRED_CHECKS:
+                    if req not in check_map:
+                        smp_breaches += 1
+                        receipt["breaches"].append({
+                            "sample_index": idx,
+                            "timestamp": ts,
+                            "reason": f"missing required wave4 check {req!r}",
+                        })
+
+        if fault_cmd and fault_every > 0 and idx % fault_every == 0:
+            ft0 = time.monotonic()
+            fproc = subprocess.run(["bash", "-c", fault_cmd], capture_output=True, text=True, env=env)
+            fdur_ms = int((time.monotonic() - ft0) * 1000)
+            fts = utc_now_iso()
+            receipt["faults_injected"] += 1
+            fev = {
+                "sample_index": idx,
+                "timestamp": fts,
+                "duration_ms": fdur_ms,
+                "status": "pass" if fproc.returncode == 0 else "fail",
+            }
+            if fproc.returncode != 0:
+                receipt["faults_failed"] += 1
+                smp_breaches += 1
+                fev["error"] = f"exit {fproc.returncode}: {(fproc.stderr or fproc.stdout).strip()[:200]}"
+                receipt["breaches"].append({
+                    "sample_index": idx,
+                    "timestamp": fts,
+                    "reason": f"fault-injection hook failed at sample {idx}: {fev['error']}",
+                })
+            receipt["fault_events"].append(fev)
+
+        smp_record = {
+            "index": idx,
+            "timestamp": ts,
+            "duration_ms": sdur_ms,
+            "metrics": smp_metrics,
+            "breaches": smp_breaches,
+        }
+        if smp_checks:
+            smp_record["checks"] = smp_checks
+        if smp_err:
+            smp_record["error"] = smp_err
+        receipt["samples"].append(smp_record)
+        receipt["samples_collected"] = len(receipt["samples"])
+        receipt["breach_count"] = len(receipt["breaches"])
+        finalize_summary()
+
+        if out_path:
+            write_atomic(out_path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+        if fail_fast and smp_breaches > 0:
+            break
+        if max_samples > 0 and idx >= max_samples:
+            break
+        now_m = time.monotonic()
+        if now_m >= deadline:
+            break
+        sleep_s = min(int_sec, max(0.0, deadline - now_m))
+        end_sleep = time.monotonic() + sleep_s
+        while not interrupted["flag"] and time.monotonic() < end_sleep:
+            time.sleep(min(0.05, max(0.0, end_sleep - time.monotonic())))
+
+    receipt["interrupted"] = interrupted["flag"]
+    finalize_summary()
+    receipt["passed"] = (
+        receipt["samples_collected"] > 0
+        and receipt["breach_count"] == 0
+        and receipt["faults_failed"] == 0
+        and not receipt["interrupted"]
+    )
+
+    if out_path:
+        write_atomic(out_path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    md = render_soak_markdown(receipt)
+    if md_out:
+        write_atomic(md_out, md)
+    summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_env:
+        with open(summary_env, "a", encoding="utf-8") as sf:
+            sf.write(md)
+
+    if not receipt["passed"]:
+        for br in receipt["breaches"]:
+            print(f"::error::perfgate soak: sample #{br['sample_index']}: {br['reason']}", file=sys.stderr)
+        if receipt["interrupted"]:
+            print("::error::perfgate soak: interrupted before completing target duration", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"OK: perfgate soak ({profile}) passed {receipt['samples_collected']} sample(s), "
+        f"{receipt['faults_injected']} fault(s), 0 breach(es) in {receipt['actual_seconds']:.3f}s"
+    )
+
+
+def cmd_render(args):
+    out_path = ""
+    pos = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--out":
+            out_path = args[i + 1]; i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]; i += 1
+        elif a.startswith("-"):
+            print(f"perfgate render: unknown option: {a}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            pos.append(a); i += 1
+
+    if not pos:
+        print("perfgate render requires <receipt.json>", file=sys.stderr)
+        sys.exit(2)
+    with open(pos[0], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    schema = data.get("schema", "")
+    if schema == "hanzo.perf-soak.v1":
+        md = render_soak_markdown(data)
+    elif schema == "hanzo.perf-gate.v1":
+        passed, eff_profile, evals, errors = evaluate_receipt(data, "", "")
+        md = render_gate_markdown(data, passed, eff_profile, evals, errors, pos[0])
+    else:
+        print(f"::error::perfgate render: unsupported schema {schema!r}", file=sys.stderr)
+        sys.exit(1)
+
+    if out_path:
+        write_atomic(out_path, md)
+    else:
+        sys.stdout.write(md)
+
+
+mode = sys.argv[1]
+rest = sys.argv[2:]
+if mode == "check":
+    cmd_check(rest)
+elif mode == "run":
+    cmd_run(rest)
+elif mode == "digest":
+    cmd_digest(rest)
+elif mode == "soak":
+    cmd_soak(rest)
+elif mode == "render":
+    cmd_render(rest)
+else:
+    print(f"perfgate: unknown subcommand: {mode}", file=sys.stderr)
+    sys.exit(2)
 PY
-
-if [ -n "$OUT_PATH" ]; then
-	mkdir -p "$(dirname "$OUT_PATH")"
-	cp "$RECEIPT_OUT" "$OUT_PATH"
-fi
-
-if [ -s "$STDERR_LOG" ]; then
-	cat "$STDERR_LOG" >&2
-fi
-
-if [ -n "$THRESHOLDS_JSON" ]; then
-	bash "$0" check --thresholds "$THRESHOLDS_JSON" "$RECEIPT_OUT"
-else
-	bash "$0" check "$RECEIPT_OUT"
-fi
