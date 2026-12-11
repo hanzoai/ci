@@ -80,7 +80,7 @@ t "no token: says which secret"       "$(printf '%s' "$out" | grep -c HANZO_DEPL
 # Every deploy in the estate would refuse to start during a blip, blaming a
 # credential that was fine. Port 1 on loopback is refused without leaving
 # the machine, so this stays offline like the rest of the suite.
-out=$(HANZO_API=http://127.0.0.1:1 HANZO_DEPLOY_TOKEN=sk-unused bash "$SD" a-slug "$site" 2>&1)
+out=$(NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 HANZO_API=http://127.0.0.1:1 HANZO_DEPLOY_TOKEN=sk-unused bash "$SD" a-slug "$site" 2>&1)
 t "unreachable API: warns rather than blaming the token"  "$(printf '%s' "$out" | grep -c 'could not reach')"     "1"
 t "unreachable API: claims no revocation"                 "$(printf '%s' "$out" | grep -c 'does not authenticate')" "0"
 
@@ -108,7 +108,7 @@ EOS
 if command -v nc >/dev/null 2>&1; then
   bash "$resp" & responder=$!
   sleep 0.4
-  out=$(HANZO_API=http://127.0.0.1:8731 HANZO_DEPLOY_TOKEN=sk-unused bash "$SD" a-slug "$site" 2>&1)
+  out=$(NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 HANZO_API=http://127.0.0.1:8731 HANZO_DEPLOY_TOKEN=sk-unused bash "$SD" a-slug "$site" 2>&1)
   kill "$responder" 2>/dev/null; wait "$responder" 2>/dev/null
   t "reachable 403: does not claim revocation"  "$(printf '%s' "$out" | grep -c 'does not authenticate')"  "0"
   t "reachable 403: gets past the preflight"    "$(printf '%s' "$out" | grep -c 'did not read as a live key')"  "1"
@@ -204,8 +204,13 @@ case "$url" in
                    if [ -n "${T_REC:-}" ]; then printf '%s' "$T_REC"
                    else jq -c '{id:"dep_x", status, files, bytes}' "$T_DIR/complete.body"; fi ;;
   # The project. T_CURRENT names the deployment it serves.
-  # T_OWN answers whether this key reaches the project: 404 when another org holds the name.
-  */v1/projects/a-slug) if [ -n "$wfmt" ]; then printf '%s' "${T_OWN:-200}"
+  # T_OWN answers whether this key reaches the project (404 when absent or held
+  # by another org). T_OWN_FIRST overrides only the first GET (e.g. 404 -> race
+  # on create -> 200 on re-check).
+  */v1/projects/a-slug) if [ -n "$wfmt" ]; then
+                     g=$(cat "$T_DIR/g" 2>/dev/null || echo 0); g=$((g + 1)); echo "$g" > "$T_DIR/g"
+                     if [ "$g" = 1 ] && [ -n "${T_OWN_FIRST:-}" ]; then printf '%s' "$T_OWN_FIRST"
+                     else printf '%s' "${T_OWN:-200}"; fi
                    else printf '{"liveUrl":"https://a-slug.hanzo.app","status":"live","currentDeploymentId":"%s"}' "${T_CURRENT:-dep_x}"; fi ;;
   https://s3.test/*) printf '%s\n' "$(IFS='|'; printf '%s' "${fields[*]}")" >> "$T_DIR/uploads" ;;
   # The published page, read back. bin/site downloads the live URL and compares
@@ -422,18 +427,31 @@ t "a failed upload is reported as error" "$(jq -r .status "$tmp/complete.body" 2
 #
 # This shim counts calls to /v1/projects and answers 503 for the first two, so a
 # pass proves the retry ran rather than that the first call happened to work.
-rm -f "$tmp/calls" "$tmp/n"
+# Already-provisioned site: GET /v1/projects/$slug returns 200 and POST
+# /v1/projects is never called at all, avoiding transient HeadBucket 503s on
+# steady-state deploys.
+rm -f "$tmp/calls" "$tmp/n" "$tmp/g"
 out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
       SITE_JOBS=1 SITE_COMMIT=abc123 SITE_REPO= \
-      T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_5XX=2 bash "$SD" a-slug "$site" 2>&1); rc=$?
+      T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_5XX=9 bash "$SD" a-slug "$site" 2>&1); rc=$?
+t "existing project checks GET first and skips POST"   "$rc"  "0"
+t "  ...zero POST /v1/projects calls"                  "$(grep -c '^POST https://api.test/v1/projects$' "$tmp/calls")"  "0"
+t "  ...checked GET /v1/projects/a-slug first"         "$(grep -c '^GET https://api.test/v1/projects/a-slug$' "$tmp/calls")"  "1"
+
+# Brand-new site (GET answers 404): falls through to POST /v1/projects, where
+# transient 503s are retried up to 5 times.
+rm -f "$tmp/calls" "$tmp/n" "$tmp/g"
+out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
+      SITE_JOBS=1 SITE_COMMIT=abc123 SITE_REPO= \
+      T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_OWN=404 T_5XX=2 bash "$SD" a-slug "$site" 2>&1); rc=$?
 t "two 503s do not lose the build"      "$rc"  "0"
 t "the 503s were retried, not ignored"  "$(cat "$tmp/n")"  "3"
 
 # The other half. Without it "retry on 5xx" and "retry on anything" both pass,
 # and the second spends four sleeps before printing a refusal it had at once.
-rm -f "$tmp/calls" "$tmp/n"
+rm -f "$tmp/calls" "$tmp/n" "$tmp/g"
 out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
-      SITE_JOBS=1 T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_5XX=9 \
+      SITE_JOBS=1 T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_OWN=404 T_5XX=9 \
       bash "$SD" a-slug "$site" 2>&1); rc=$?
 t "a plane that never recovers fails"   "$([ "$rc" != 0 ] && echo failed)"  "failed"
 t "it gives up rather than hammering"   "$(cat "$tmp/n")"  "5"
@@ -484,7 +502,7 @@ out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
       bash "$SD" a-slug "$site" 2>&1); rc=$?
 t "an unpublished preview publishes"       "$rc"  "0"
 t "  ...read back from the deployment"     "$(grep -c '^GET https://api.test/v1/projects/a-slug/deployments/dep_x$' "$tmp/calls")"  "1"
-t "  ...and from the project it serves"    "$(grep -c '^GET https://api.test/v1/projects/a-slug$' "$tmp/calls")"  "1"
+t "  ...and from the project it serves"    "$(grep -c '^GET https://api.test/v1/projects/a-slug$' "$tmp/calls")"  "2"
 t "  ...saying so"                         "$(printf '%s' "$out" | grep -c '^::notice::https://a-slug.hanzo.app answers 404')"  "1"
 t "  ...not calling it unreadable"         "$(printf '%s' "$out" | grep -c 'does not serve its own bytes')"  "0"
 
@@ -554,6 +572,28 @@ out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
       SITE_JOBS=1 T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_HELD="$held_stale" \
       bash "$SD" a-slug "$inc" 2>&1); rc=$?
 t "other bytes under a key are replaced"      "$(grep -c 'key=acme/a-slug/index.html' "$tmp/uploads")"  "1"
+# Regression: a freshly provisioned prefix answers 200 {"objects":[]} (0 held).
+# With awk's `NR==FNR`, an empty first file left NR==FNR true for every line of
+# the local hashes file, reporting "0 of N files are not in the store; 0 objects
+# held" and skipping every upload until completion returned 409. Zero held
+# objects must trigger a full upload immediately on the first pass.
+rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/g"
+out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
+      SITE_JOBS=1 T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_HELD='{"objects":[]}' \
+      bash "$SD" a-slug "$inc" 2>&1); rc=$?
+t "empty store listing (0 objects held) publishes" "$rc"  "0"
+t "  ...reports all files missing from store"      "$(printf '%s\n' "$out" | grep -c 'incremental: 3 of 3 files are not in the store as built; 0 objects held')"  "1"
+t "  ...uploads every file + record immediately"   "$(wc -l < "$tmp/uploads" | tr -d ' ')"  "4"
+t "  ...completing once without a 409 repair"      "$(grep -c '/complete$' "$tmp/calls")"  "1"
+# Same empty-held guard inside proven(): if the store holds 0 objects even after
+# upload, proven() must fail closed rather than treating empty held as proven.
+rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/g"
+out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
+      SITE_JOBS=1 T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_HELD='{"objects":[]}' T_LOSE=_next/static/a.js \
+      bash "$SD" a-slug "$inc" 2>&1); rc=$?
+t "empty store after upload fails proven() closed" "$([ "$rc" != 0 ] && echo failed)"  "failed"
+t "  ...never uploading pages before build output" "$(grep -c '\.html|' "$tmp/uploads")"  "0"
+
 # A plane that does not list the prefix gets everything.
 rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists"
 out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test \
@@ -627,8 +667,8 @@ t "  ...proven in between"                     "$(printf '%s\n' "$out" | grep -c
 # copy and are not uploaded; the page that differs is. Without the grant saying the
 # plane copies, everything is uploaded, because a plane that ignores `copy` would
 # leave those keys missing.
-peer="$tmp/peer"; cp -al "$inc" "$peer"; cp --remove-destination "$inc/index.html" "$tmp/idx" 2>/dev/null
-echo different > "$tmp/mine-index"; rm -rf "$tmp/mine"; cp -al "$inc" "$tmp/mine"; cp --remove-destination "$tmp/mine-index" "$tmp/mine/index.html"
+peer="$tmp/peer"; rm -rf "$peer"; cp -R "$inc" "$peer"
+echo different > "$tmp/mine-index"; rm -rf "$tmp/mine"; cp -R "$inc" "$tmp/mine"; rm -f "$tmp/mine/index.html"; cp "$tmp/mine-index" "$tmp/mine/index.html"
 ENQC="${ENQ/\"upload\":{/\"upload\":{\"copy\":true,}"
 for grant in "$ENQC" "$ENQ"; do
   rm -f "$tmp/calls" "$tmp/uploads" "$tmp/complete.body"
@@ -647,12 +687,15 @@ for grant in "$ENQC" "$ENQ"; do
 done
 
 # --- a 409 on the create ----------------------------------------------------------
-# This org's own project: publish to it. Another org's name: stop there, saying so.
-rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/n"
+# Concurrent self-provision race (first GET 404 -> POST 409 -> re-check GET 200):
+# this org holds the project, so publish to it. Another org's name (404 -> 409 -> 404):
+# stop there, saying so.
+rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/n" "$tmp/g"
 out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test SITE_JOBS=1 \
-      T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_CREATE=409 bash "$SD" a-slug "$site" 2>&1); rc=$?
+      T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_OWN_FIRST=404 T_OWN=200 T_CREATE=409 bash "$SD" a-slug "$site" 2>&1); rc=$?
 t "409 on a slug this org holds publishes"   "$rc"  "0"
-rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/n"
+t "  ...attempted POST /v1/projects after 404" "$(grep -c '^POST https://api.test/v1/projects$' "$tmp/calls")"  "1"
+rm -f "$tmp/calls" "$tmp/uploads" "$tmp/c409" "$tmp/lists" "$tmp/n" "$tmp/g"
 out=$(PATH="$shim:$PATH" HANZO_API=https://api.test HANZO_DEPLOY_TOKEN=sk-test SITE_JOBS=1 \
       T_DIR="$tmp" T_ENQ="$ENQ" T_DONE="$DONE" T_CREATE=409 T_OWN=404 \
       T_HELDBY='{"detail":"a-slug.hanzo.app is taken"}' bash "$SD" a-slug "$site" 2>&1); rc=$?
