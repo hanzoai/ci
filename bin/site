@@ -324,47 +324,64 @@ post() {
   printf '%s' "$code"
 }
 
+get_code() {
+  local out=$1 url=$2 code attempt
+  for attempt in 1 2 3 4 5; do
+    code=$(curl -sS -o "$out" -w '%{http_code}' \
+      -H "Authorization: Bearer $HANZO_DEPLOY_TOKEN" "$url" || true)
+    case "$code" in 5??|000|"") ;; *) break ;; esac
+    [ "$attempt" -lt 5 ] || break
+    sleep $((attempt * 4))
+  done
+  printf '%s' "${code:-000}"
+}
+
 # ---- 0b. ensure the project exists (self-provision) --------------------------
+# Check whether this org already holds the project FIRST via a read-only GET.
+# Calling POST /v1/projects unconditionally runs provisioning checks (including
+# storage HeadBucket/namespace checks) that can transiently 503 on sites that
+# are already provisioned. Only when GET answers 404 do we self-provision.
+#
 # A brand-new slug has no project, and the enqueue below 404s on a missing one —
-# which is why every never-before-deployed site failed its first run. Create it
-# idempotently here instead: 200/201 the first time, 409 every time after (read
-# below). So a new site needs no out-of-band `POST /v1/projects`; committing the
-# workflow is enough. The repo is linked so the deploy's lifecycle events name a
-# repo and reach the notify subscriptions keyed on it — the enqueue itself no
-# longer requires a link; SITE_REPO overrides the origin for a
-# checkout whose remote is not the canonical repo. The URL is read as configured:
-# `git remote get-url` expands insteadOf, and the job's insteadOf writes a token
-# into every github.com URL.
-repo="${SITE_REPO:-$(git config --get remote.origin.url 2>/dev/null || true)}"
-pcode=$(post "$work"/sd-proj.json "$api/v1/projects" \
-  "$(jq -nc --arg s "$slug" --arg u "$repo" --arg b "${SITE_BRANCH:-main}" \
-        '{slug:$s, name:$s} + (if $u=="" then {} else {repo:{url:$u, branch:$b}} end)')")
-case "$pcode" in
-  200|201) : ;;  # created now
-  # A 409 has two meanings: this org already holds the slug (the state we need),
-  # or another org holds the name, since <slug>.hanzo.app is one namespace across
-  # every org. Only a GET tells them apart; the second would otherwise surface
-  # one step later as the enqueue's "project not found".
-  409)
-    if [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-             -H "Authorization: Bearer $HANZO_DEPLOY_TOKEN" \
-             "$api/v1/projects/$slug" || true)" != 200 ]; then
-      echo "::error::the name $slug is held by a project this key cannot reach: $(head -c 300 "$work"/sd-proj.json). Pick another site.slug in hanzo.yml, or have the holder delete theirs."; exit 1
-    fi ;;
-  # Creating a project and publishing to one are separate rights, and a
-  # credential can hold the second without the first. Refused means only that
-  # this key may not open a project; whether the project is there is a
-  # different question, and asking it is one GET. A key that may publish to an
-  # existing project should publish to it.
-  401|403)
-    if [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-             -H "Authorization: Bearer $HANZO_DEPLOY_TOKEN" \
-             "$api/v1/projects/$slug" || true)" = 200 ]; then
-      echo "::notice::$slug exists; this key may publish to it but not create projects"
-    else
-      echo "::error::ensure project $slug returned HTTP $pcode"; head -c 400 "$work"/sd-proj.json; echo; exit 1
-    fi ;;
-  *) echo "::error::ensure project $slug returned HTTP $pcode"; head -c 400 "$work"/sd-proj.json; echo; exit 1 ;;
+# so creating it on 404 keeps committing the workflow enough for a new site.
+# The repo is linked so the deploy's lifecycle events name a repo and reach the
+# notify subscriptions keyed on it — the enqueue itself no longer requires a
+# link; SITE_REPO overrides the origin for a checkout whose remote is not the
+# canonical repo. The URL is read as configured: `git remote get-url` expands
+# insteadOf, and the job's insteadOf writes a token into every github.com URL.
+gcode=$(get_code "$work"/sd-proj.json "$api/v1/projects/$slug")
+case "$gcode" in
+  200) : ;;  # already provisioned and reachable by this key
+  404)
+    repo="${SITE_REPO:-$(git config --get remote.origin.url 2>/dev/null || true)}"
+    pcode=$(post "$work"/sd-proj.json "$api/v1/projects" \
+      "$(jq -nc --arg s "$slug" --arg u "$repo" --arg b "${SITE_BRANCH:-main}" \
+            '{slug:$s, name:$s} + (if $u=="" then {} else {repo:{url:$u, branch:$b}} end)')")
+    case "$pcode" in
+      200|201) : ;;  # created now
+      # A 409 has two meanings: a concurrent create just provisioned it for this
+      # org (the state we need), or another org holds the name, since
+      # <slug>.hanzo.app is one namespace across every org. Only a GET tells
+      # them apart; the second would otherwise surface one step later as the
+      # enqueue's "project not found".
+      409)
+        if [ "$(get_code /dev/null "$api/v1/projects/$slug")" != 200 ]; then
+          echo "::error::the name $slug is held by a project this key cannot reach: $(head -c 300 "$work"/sd-proj.json). Pick another site.slug in hanzo.yml, or have the holder delete theirs."; exit 1
+        fi ;;
+      # Creating a project and publishing to one are separate rights, and a
+      # credential can hold the second without the first. Refused means only that
+      # this key may not open a project; whether the project is there is a
+      # different question, and asking it is one GET. A key that may publish to an
+      # existing project should publish to it.
+      401|403)
+        if [ "$(get_code /dev/null "$api/v1/projects/$slug")" = 200 ]; then
+          echo "::notice::$slug exists; this key may publish to it but not create projects"
+        else
+          echo "::error::ensure project $slug returned HTTP $pcode"; head -c 400 "$work"/sd-proj.json; echo; exit 1
+        fi ;;
+      *) echo "::error::ensure project $slug returned HTTP $pcode"; head -c 400 "$work"/sd-proj.json; echo; exit 1 ;;
+    esac ;;
+  *) echo "::error::check project $slug returned HTTP $gcode"; head -c 400 "$work"/sd-proj.json; echo; exit 1 ;;
 esac
 
 # ---- 1. enqueue -------------------------------------------------------------
@@ -471,7 +488,12 @@ cp "$work/real" "$work/upload"
 if [ -n "${SITE_FULL:-}" ]; then
   echo "SITE_FULL: sending everything"
 elif held; then
-  awk 'NR==FNR{have[$0]=1; next} !($0 in have){print substr($0, 35)}' "$work/held" "$work/hashes" > "$work/upload"
+  # Guard against empty "$work/held" (0 objects in the store): with `NR==FNR`,
+  # an empty first file leaves NR==FNR true for every line of the second file,
+  # silently dropping the entire upload list until completion returns 409.
+  if [ -s "$work/held" ]; then
+    awk 'FILENAME==ARGV[1]{have[$0]=1; next} !($0 in have){print substr($0, 35)}' "$work/held" "$work/hashes" > "$work/upload"
+  fi
   echo "incremental: $(grep -c . "$work/upload" || true) of $((count - 1)) files are not in the store as built; $(grep -c . "$work/held" || true) objects held"
 else
   echo "sending everything"
@@ -613,7 +635,7 @@ proven() {
   [ -s "$work/built" ] || return 0
   for pass in 1 2; do
     held || { echo "the build output is not proven in the store: the plane does not list it"; return 0; }
-    awk 'NR==FNR{have[$0]=1; next} !($0 in have){print substr($0, 35)}' "$work/held" "$work/built" > "$work/unproven"
+    awk 'FILENAME==ARGV[1]{have[$0]=1; next} !($0 in have){print substr($0, 35)}' "$work/held" "$work/built" > "$work/unproven"
     [ -s "$work/unproven" ] || { echo "proven: all $(grep -c . "$work/built") build-output files of the release are in the store"; return 0; }
     [ "$pass" = 2 ] && break
     echo "the store lacks $(grep -c . "$work/unproven") build-output files after they were sent; sending them again"
@@ -656,7 +678,7 @@ for round in 1 2; do
   [ "$code" = 409 ] || break
   echo "the plane holds the release incomplete: $(jq -r '.detail // .error // .message // empty' "$work"/sd-resp.json 2>/dev/null | head -c 400)"
   held || break
-  awk 'NR==FNR{k[substr($0, index($0, "  ") + 2)]=1; next} !($0 in k)' "$work/held" "$work/manifest" > "$work/missing"
+  awk 'FILENAME==ARGV[1]{k[substr($0, index($0, "  ") + 2)]=1; next} !($0 in k)' "$work/held" "$work/manifest" > "$work/missing"
   [ -s "$work/missing" ] || break
   echo "sending the $(grep -c . "$work/missing") the store does not hold"
   send "$work/missing"
