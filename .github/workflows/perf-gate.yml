@@ -1,5 +1,5 @@
-# Hanzo Perf Gate — reusable Wave 4 fleet performance & stability regression
-# gate workflow.
+# Hanzo Perf Gate — reusable Wave 4 continuous optimization & stability
+# regression gate workflow.
 #
 # Caller (.github/workflows/perf-gate.yml in any repo):
 #
@@ -14,6 +14,8 @@
 #       with:
 #         command: bash scripts/perf-gate.sh --out perf-gate-receipt.json
 #         receipt: perf-gate-receipt.json
+#         markdown: perf-gate-receipt.md
+#         profile: wave4
 #
 # Every input is `type: string` with a default so Hanzo Git never substitutes a
 # zero boolean/number, and fork PRs are isolated on `ephemeral-linux-amd64` with
@@ -31,10 +33,26 @@ on:
         description: Path to the JSON receipt produced by command (validated by bin/perfgate).
         type: string
         default: perf-gate-receipt.json
+      markdown:
+        description: Path to write the rendered Markdown receipt summary.
+        type: string
+        default: perf-gate-receipt.md
+      profile:
+        description: Budget profile to enforce ('baseline' or 'wave4').
+        type: string
+        default: baseline
       thresholds:
-        description: Optional JSON object overriding baseline thresholds (defaults to Wave 4 budgets).
+        description: Optional JSON object overriding baseline/wave4 thresholds.
         type: string
         default: ''
+      oci_refs:
+        description: Optional comma-separated immutable OCI image refs (@sha256:...) to verify multi-arch digests.
+        type: string
+        default: ''
+      oci_platforms:
+        description: Required comma-separated OCI platforms when oci_refs is set.
+        type: string
+        default: linux/amd64,linux/arm64
       runner:
         description: Runner label for trusted jobs.
         type: string
@@ -43,7 +61,7 @@ on:
 jobs:
   perf-gate:
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || inputs.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
     steps:
@@ -69,9 +87,21 @@ jobs:
         env:
           GATE_CMD: ${{ inputs.command }}
           GATE_RECEIPT: ${{ inputs.receipt }}
+          GATE_MD: ${{ inputs.markdown }}
+          PERFGATE_PROFILE: ${{ inputs.profile }}
           PERFGATE_THRESHOLDS: ${{ inputs.thresholds }}
+          OCI_REFS: ${{ inputs.oci_refs }}
+          OCI_PLATFORMS: ${{ inputs.oci_platforms }}
           GOWORK: 'off'
         run: |
           set -euo pipefail
           bash -c "$GATE_CMD"
-          bash .hanzo-ci-tools/bin/perfgate check "$GATE_RECEIPT"
+          if [ -n "$OCI_REFS" ]; then
+            IFS=',' read -r -a refs <<< "$OCI_REFS"
+            for ref in "${refs[@]}"; do
+              ref="$(printf '%s' "$ref" | xargs)"
+              [ -n "$ref" ] || continue
+              bash .hanzo-ci-tools/bin/perfgate digest --platforms "$OCI_PLATFORMS" "$ref"
+            done
+          fi
+          bash .hanzo-ci-tools/bin/perfgate check --profile "$PERFGATE_PROFILE" --md "$GATE_MD" "$GATE_RECEIPT"

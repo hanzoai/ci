@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Hanzo Cloud 24-Hour Continuous Stability Qualification Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 02:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=hanzo-perfgate-soak.service
+
+[Install]
+WantedBy=timers.target

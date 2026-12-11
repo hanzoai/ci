@@ -1,0 +1,33 @@
+[Unit]
+Description=Hanzo Cloud 24-Hour Continuous Stability Qualification (perfgate soak)
+Documentation=https://github.com/hanzoai/ci
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hanzo
+Group=hanzo
+WorkingDirectory=/opt/hanzo/ci
+StateDirectory=hanzo/perfgate
+Environment=PERFGATE_PROFILE=wave4
+Environment=PERFGATE_SOAK_DURATION=24h
+Environment=PERFGATE_SOAK_INTERVAL=60s
+Environment=PERFGATE_FAULT_EVERY=30
+Environment=PERFGATE_SOAK_RECEIPT=/var/lib/hanzo/perfgate/soak-latest.json
+Environment=PERFGATE_SOAK_MD=/var/lib/hanzo/perfgate/soak-latest.md
+Environment=PERFGATE_SAMPLE_CMD=/opt/hanzo/scripts/soak-sample.sh
+Environment=PERFGATE_FAULT_CMD=
+EnvironmentFile=-/etc/hanzo/perfgate-soak.env
+ExecStart=/usr/bin/env bash -c 'exec /opt/hanzo/ci/bin/perfgate soak --duration="${PERFGATE_SOAK_DURATION}" --interval="${PERFGATE_SOAK_INTERVAL}" --profile="${PERFGATE_PROFILE}" ${PERFGATE_FAULT_CMD:+--fault-cmd="$PERFGATE_FAULT_CMD" --fault-every="$PERFGATE_FAULT_EVERY"} --out="${PERFGATE_SOAK_RECEIPT}" --md="${PERFGATE_SOAK_MD}" -- bash -c "${PERFGATE_SAMPLE_CMD}"'
+TimeoutStartSec=90000
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
