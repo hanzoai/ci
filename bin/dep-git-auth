@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# dep-git-auth — scoped read-only git dependency authentication for CI test gates.
+#
+# Separation of concerns:
+# - Never embeds credentials in git URLs (`https://user:tok@...`) or argv.
+# - Never writes unauthenticated `insteadOf` rewrites.
+# - Never reads publish/deploy credentials (GHCR_TOKEN, HANZO_DEPLOY_TOKEN, GIT_PUSH_TOKEN, etc.).
+# - Writes an isolated 0600 gitconfig file (`$CFG`) using scoped `http.<prefix>.extraHeader`
+#   and always exports `GIT_TERMINAL_PROMPT=0` + `GIT_CONFIG_NOSYSTEM=1` into `$GITHUB_ENV`.
+set -uo pipefail
+
+CFG="${CFG:-${RUNNER_TEMP:-/tmp}/gitconfig-dep-read}"
+GOMOD="${GOMOD:-}"
+OWNER="${OWNER:-}"
+FORGE_HOST="${FORGE_HOST:-https://git.hanzo.ai}"
+FORGE_HOST="${FORGE_HOST%/}"
+
+# Dedicated read-only dependency token takes strict precedence over the job's forge bearer.
+# Publish/deploy tokens (GHCR_TOKEN, HANZO_DEPLOY_TOKEN, GIT_PUSH_TOKEN) are never consulted.
+DEP_FORGE_TOKEN="${HANZO_DEP_READ_TOKEN:-${HANZO_API_TOKEN:-}}"
+if [ -n "$DEP_FORGE_TOKEN" ]; then
+  echo "::add-mask::$DEP_FORGE_TOKEN"
+fi
+
+# Always enforce non-interactive git and suppress host/system config leakage.
+if [ -n "${GITHUB_ENV:-}" ]; then
+  {
+    echo "GIT_TERMINAL_PROMPT=0"
+    echo "GIT_CONFIG_NOSYSTEM=1"
+  } >> "$GITHUB_ENV"
+fi
+
+# Deduplicated namespace list.
+seen=""
+if [ -n "${SEEN:-}" ]; then
+  for o in $SEEN; do
+    case " $seen " in *" $o "*) continue ;; esac
+    seen="$seen $o"
+  done
+else
+  for o in hanzoai hanzo-inc hanzo-ds hanzokv hanzos3 luxfi luxwallet zap-proto zooai $OWNER; do
+    [ -n "$o" ] || continue
+    case " $seen " in *" $o "*) continue ;; esac
+    seen="$seen $o"
+  done
+fi
+
+# Clear actions/checkout's local extraheader if inside a git worktree so single-repo
+# checkout credentials cannot override per-org headers on cross-org module fetches.
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git config --local --name-only --get-regexp '^http\..*extraheader$' 2>/dev/null \
+    | while read -r k; do git config --local --unset-all "$k"; done || true
+fi
+
+umask 077
+mkdir -p "$(dirname "$CFG")"
+: > "$CFG"
+chmod 600 "$CFG"
+
+wrote=0
+err_file="${RUNNER_TEMP:-/tmp}/apptoken-dep.err"
+apptoken_cmd="${APPTOKEN_CMD:-}"
+if [ -z "$apptoken_cmd" ] && [ -n "${CI_HOME:-}" ] && [ -f "$CI_HOME/bin/apptoken" ]; then
+  apptoken_cmd="$CI_HOME/bin/apptoken"
+fi
+
+has_mod_org() {
+  local org=$1
+  [ -n "$GOMOD" ] && [ -f "$GOMOD" ] && grep -q "github[.]com/${org}/" "$GOMOD" 2>/dev/null
+}
+
+write_forge_read_scope() {
+  local org=$1 tok=$2
+  [ -n "$tok" ] || return 1
+  {
+    printf '[url "%s/%s/"]\n\tinsteadOf = https://github.com/%s/\n' "$FORGE_HOST" "$org" "$org"
+    printf '[http "%s/%s/"]\n\textraHeader = Authorization: Bearer %s\n' "$FORGE_HOST" "$org" "$tok"
+  } >> "$CFG"
+  wrote=1
+}
+
+write_github_read_scope() {
+  local org=$1 tok=$2 b64
+  [ -n "$tok" ] || return 1
+  b64=$(printf 'x-access-token:%s' "$tok" | base64 | tr -d '\n')
+  printf '[http "https://github.com/%s/"]\n\textraHeader = Authorization: Basic %s\n' "$org" "$b64" >> "$CFG"
+  wrote=1
+}
+
+for o in $seen; do
+  case "$o" in
+    luxfi|luxwallet|zap-proto)
+      # Flagged orgs resolve via canonical git.hanzo.ai mirrors ONLY when a read-only
+      # forge credential is present. Never emit an unauthenticated insteadOf rewrite.
+      if has_mod_org "$o"; then
+        if [ -n "$DEP_FORGE_TOKEN" ]; then
+          write_forge_read_scope "$o" "$DEP_FORGE_TOKEN"
+          echo "github.com/$o modules routed via $FORGE_HOST/$o (scoped read auth)"
+        else
+          echo "github.com/$o: no read-only forge token — skipping insteadOf rewrite (public proxy/direct only)"
+        fi
+      fi
+      continue
+      ;;
+  esac
+
+  tok=""
+  if [ "$o" = "$OWNER" ]; then
+    tok="${GIT_TOKEN:-}"
+  elif has_mod_org "$o" && [ -n "$apptoken_cmd" ]; then
+    if tok=$(bash "$apptoken_cmd" "$o" '{"contents":"read"}' 2>"$err_file") && [ -n "$tok" ]; then
+      echo "::add-mask::$tok"
+    else
+      tok=""
+      [ -s "$err_file" ] && sed 's/^::error::/::warning::/' "$err_file" >&2
+    fi
+  fi
+
+  if [ -n "$tok" ]; then
+    write_github_read_scope "$o" "$tok"
+    echo "github.com/$o modules authenticated (read-only header)"
+  elif has_mod_org "$o" && [ -n "$DEP_FORGE_TOKEN" ]; then
+    write_forge_read_scope "$o" "$DEP_FORGE_TOKEN"
+    echo "github.com/$o modules routed via $FORGE_HOST/$o (scoped read fallback)"
+  fi
+done
+
+if [ "$wrote" = 1 ]; then
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "GIT_CONFIG_GLOBAL=$CFG" >> "$GITHUB_ENV"
+  fi
+  echo "dep-git-auth: configured scoped read-only dependency auth"
+else
+  rm -f "$CFG"
+  echo "dep-git-auth: no scoped dependency tokens — public proxy/direct only (GIT_TERMINAL_PROMPT=0)"
+fi

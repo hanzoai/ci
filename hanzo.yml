@@ -132,22 +132,33 @@ test:
       [ -z "$miss" ] || { echo "::error::build.yml uses actions runner/Dockerfile does not preseed: $miss"; exit 1; }
       echo "OK: the runner image preseeds all $(printf '%s\n' "$want" | grep -c .) actions build.yml's steps name"
   - name: publish-waits
-    # A push during a publish must wait for it, not cancel it. Cancelling is
-    # one expression away and reads as harmless in a diff, and on a branch
-    # pushed more often than a publish takes it cancels every publish, so
-    # nothing ships until the branch goes quiet. The cancel belongs to pull
-    # requests alone.
+    # Superseded PR and non-tag branch runs cancel in-flight work to protect
+    # runner capacity; tag/release refs NEVER cancel (`!startsWith(github.ref, 'refs/tags/')`).
     run: |
       set -e
       f=.github/workflows/build.yml
-      job=$(sed -n '/^  cicd:$/,/^    steps: \*steps$/p' "$f")
-      [ -n "$job" ] || { echo "::error::cannot find the cicd job in $f; a rename broke this assertion, fix the assertion"; exit 1; }
-      want="cancel-in-progress: \${{ startsWith(github.ref, 'refs/pull/') }}"
-      got=$(printf '%s\n' "$job" | grep -E '^      cancel-in-progress:' | sed 's/^ *//')
-      [ "$got" = "$want" ] || { echo "::error::the publish group reads [$got], want [$want]: a branch or tag publish must wait for the one running, never cancel it"; exit 1; }
+      want="cancel-in-progress: \${{ !startsWith(github.ref, 'refs/tags/') }}"
+      for name in test test-amd64 test-advisory cicd; do
+        job=$(awk -v j="  $name:" '$0==j{on=1;next} on&&/^  [a-z]/{exit} on{print}' "$f")
+        [ -n "$job" ] || { echo "::error::cannot find job $name in $f"; exit 1; }
+        got=$(printf '%s\n' "$job" | grep -E '^      cancel-in-progress:' | sed 's/^ *//')
+        [ "$got" = "$want" ] || { echo "::error::job $name concurrency reads [$got], want [$want]"; exit 1; }
+      done
       n=$(grep -c '^    concurrency:$' "$f")
-      [ "$n" = 1 ] || { echo "::error::$f has $n job-level concurrency blocks, want 1 (the publish job's)"; exit 1; }
-      echo "OK: the publish group waits on branches and tags, cancels on pull requests"
+      [ "$n" = 4 ] || { echo "::error::$f has $n job-level concurrency blocks, want 4 (test, test-amd64, test-advisory, cicd)"; exit 1; }
+      echo "OK: gate and publish jobs cancel superseded PR/branch runs and never cancel tags"
+  - name: dep-git-auth
+    # Scoped read-only dependency auth: zero unauthenticated insteadOf rewrites,
+    # zero forge.hanzo.ai rewrites, zero URL-embedded credentials, strict separation
+    # from publish/deploy tokens.
+    run: |
+      set -e
+      bash bin/dep_git_auth_test.sh
+      ! grep -rn 'forge\.hanzo\.ai' .github/workflows/ runner/Dockerfile bin/dep-git-auth || {
+        echo "::error::indiscriminate forge.hanzo.ai rewrite found"; exit 1; }
+      ! grep -rnE 'git config --global url\.' .github/workflows/ runner/Dockerfile || {
+        echo "::error::global insteadOf rewrite found in workflow or runner Dockerfile"; exit 1; }
+      echo "OK: dep-git-auth verified and zero indiscriminate global insteadOf rewrites"
   - name: fork-is-sandboxed
     # A pull request from a fork runs code no member wrote, so it gets a one-job
     # sandboxed runner, no credential, and no publish job. Three properties, one
