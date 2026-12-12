@@ -302,6 +302,13 @@ jobs:
       # with no definition and the run is never created. `steps` survives an
       # alias only because it is decoded into structs first.
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
       # corepack fetches the pnpm/yarn TARBALL ITSELF from registry.npmjs.org,
       # and it does not read .npmrc to do it — so 317 repos that pin
       # `packageManager` reach out to npmjs on every install no matter how
@@ -327,6 +334,22 @@ jobs:
           d="$RUNNER_TEMP/docker"
           mkdir -p "$d"
           echo "DOCKER_CONFIG=$d" >> "$GITHUB_ENV"
+
+      # STAGE: which stages of the lifecycle this run may reach. build, test,
+      # security, package and sign always run (a pull request builds and attests a
+      # candidate); release-authorization is this step; publish, deploy and live
+      # acceptance run only when it says `release`. See README "Stages".
+      - name: Release authorization
+        run: |
+          if [ "$HANZO_CI_PR" = true ]; then stage=candidate
+          elif [ "$HANZO_CI_RELEASE" = true ]; then stage=release
+          else stage=denied; fi
+          echo "stage=$stage event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
+          case "$stage" in
+            candidate) echo "::notice::candidate: this run builds and attests; it pushes no release tag, moves no pin, deploys nothing" ;;
+            denied)    echo "::notice::release denied: vars.HANZO_CI_RELEASE is 'false'; this run publishes nothing" ;;
+          esac
+          [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "**stage: $stage** (\`$GITHUB_EVENT_NAME\`, \`${GITHUB_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v4
         with:
@@ -1188,7 +1211,7 @@ jobs:
           fi
 
       - name: Log in to GHCR (the KMS ghcr token, else the automatic token)
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0')
+        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
         # ghcr.io AUTHENTICATES A PERSONAL ACCESS TOKEN (CLASSIC) OR THE JOB'S OWN
         # GITHUB_TOKEN, AND NOTHING ELSE: GitHub Docs, "Working with the Container
         # registry" — "GitHub Packages only supports authentication using a personal
@@ -1255,7 +1278,7 @@ jobs:
 
 
       - name: GHCR push credential (KMS write:packages token)
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0')
+        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
         env:
           KUBECONFIG: ${{ steps.kms.outputs.kubeconfig }}
         # The per-job GITHUB_TOKEN can only push a
@@ -2364,7 +2387,7 @@ jobs:
         # platform's own browser client, so the only token it admits is one that
         # a sign-in mints and no build holds one. One job, one address, and it is
         # the address that can answer.
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode == 'delegate') && env.HANZO_CI_TRUSTED == 'true'
+        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode == 'delegate') && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_RELEASE == 'true'
         env:
           # `/v1/build`, FLAT, because building is its own service rather than
           # something platform owns — cloud registers it there and at no other
@@ -2727,7 +2750,7 @@ jobs:
         #
         # Nothing here needs the toolchains above it and Deploy still follows it,
         # so the ordering costs nothing and a red gate produces no image at all.
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate')
+        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' || env.HANZO_CI_PR == 'true')
         run: |
           set -euo pipefail
           # Test-only callers (hanzo.yml without `images:` — e.g. a repo whose
@@ -2735,6 +2758,27 @@ jobs:
           # build step entirely instead of exploding on a null .images.
           if [ "$(yq -r '.images // [] | length' hanzo.yml 2>/dev/null || echo 0)" = "0" ]; then
             echo "::notice::no images: in hanzo.yml — test-only caller, skipping build"; exit 0
+          fi
+          # A PULL REQUEST BUILDS A CANDIDATE: the same Dockerfile, args and
+          # secrets as the release, for the one architecture this runner is, with
+          # an SBOM and max-mode provenance attached, written to an OCI archive on
+          # this runner and PUSHED NOWHERE. Its identity is
+          # <repo>:sha-<full 40-hex commit>, which no release lane writes. No
+          # registry credential exists in this run (the login steps above are
+          # release-only) and `--push` is absent from this path, so a candidate
+          # cannot reach a registry, and no semver, tag or pin moves. There is no
+          # restricted staging registry to push to: the cluster registry is
+          # read-only, oci.hanzo.ai mirrors ghcr, and ghcr is the one writable
+          # store, which is the release registry.
+          PR=0; [ "${HANZO_CI_PR:-}" = true ] && PR=1
+          if [ "$PR" = 1 ]; then
+            docker info >/dev/null 2>&1 || {
+              echo "::warning::no docker on this runner: the candidate image was NOT built"
+              [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "Candidate image: not built (no docker on this runner)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0; }
+            CB="cand-${GITHUB_RUN_ID:-0}-$$"
+            docker buildx create --name "$CB" --driver docker-container >/dev/null
+            trap 'docker buildx rm -f "$CB" >/dev/null 2>&1 || true' EXIT
           fi
           # Build-time private Go module read (the buildx `gh_token` secret) is
           # GIT_TOKEN, the installation token the mint step put in the environment:
@@ -2787,6 +2831,12 @@ jobs:
               aarch64|arm64) self=linux/arm64 ;;
               *)             self="linux/$(uname -m)" ;;
             esac
+            if [ "$PR" = 1 ]; then
+              case ",$plats," in
+                *",$self,"*) plats=$self ;;
+                *) echo "::notice::images[$name] declares $plats and this runner is $self: no candidate built here"; continue ;;
+              esac
+            fi
             for p in ${plats//,/ }; do
               [ "$p" = "$self" ] && continue
               echo "::error::images[$name] builds for $plats and this runner is $self. Building $p here means emulating it, which is slower than the fleet can absorb and is why one node carries every build. Three ways forward: drop \`mode: buildx\` and the door builds each architecture in-cluster on a node of that architecture; pass \`runner:\` for $p to build it on a machine of that kind; or declare \`platforms: [$self]\` in hanzo.yml to ship one architecture on purpose — an image with one half is a service that cannot move off the node that serves it."
@@ -2827,7 +2877,9 @@ jobs:
             # the rule; it is monotonic against the repo's manifest AND the
             # registry, so one tag can never cover two digests.
             ver=""
-            if [ "$IS_TAG" = 1 ]; then
+            if [ "$PR" = 1 ]; then
+              ver="candidate-$SHORT"   # not a release: never a number a pin could name
+            elif [ "$IS_TAG" = 1 ]; then
               # Release build: the git tag IS the version. Identity in, identity
               # out — deriving here would publish a number nobody asked for.
               :
@@ -2855,6 +2907,7 @@ jobs:
             # script for the rule.
             #
             TAGS=$("$CI_HOME/bin/imgtags" "$repo" "${ver:-$REL}" "$SHORT" "$plats" "$sfx" | sed 's/^/-t /' | tr '\n' ' ')
+            [ "$PR" = 0 ] || TAGS="-t $repo:sha-$GITHUB_SHA${sfx:+-$sfx}"
             echo "::group::build $name → $repo (${sfx}) [$plats]"
             # --build-arg assembly: hanzo.yml `args` + `build_secrets` (KMS values
             # the KMS step exported into the env above). Empty when a repo declares
@@ -2919,6 +2972,18 @@ jobs:
             # GIT_TOKEN (minted from the GitHub App, via GITHUB_ENV) is passed as the `gh_token`
             # BuildKit secret so Dockerfiles can clone private Go modules; omitted
             # cleanly when absent (public-only builds unaffected).
+            if [ "$PR" = 1 ]; then
+              cand="$repo:sha-$GITHUB_SHA${sfx:+-$sfx}"
+              meta="$RUNNER_TEMP/candidate-$name.json"; oci="$RUNNER_TEMP/candidate-$name.oci.tar"
+              docker buildx build --builder "$CB" --platform "$plats" $BUILD_ARGS $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} \
+                --sbom=true --provenance=mode=max --metadata-file "$meta" --output "type=oci,dest=$oci,name=$cand" -f "$df" "$ctx"
+              dig=$(jq -r '."containerimage.digest" // empty' "$meta")
+              [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::candidate $cand produced no digest"; exit 1; }
+              echo "candidate $cand @ $dig [$plats] with SBOM and provenance; NOT pushed"
+              [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "| \`$cand\` | \`$dig\` | $plats | not pushed |" >> "$RUNNER_TEMP/candidates.md"
+              echo "::endgroup::"
+              continue
+            fi
             docker buildx build --platform "$plats" $BUILD_ARGS $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} --push $TAGS -f "$df" "$ctx"
             # The semver is the tag the fleet PINS, so prove it exists before the
             # run goes green — buildx can exit 0 while the manifest is not yet
@@ -2948,6 +3013,10 @@ jobs:
           # digest are printed TOGETHER because they are one fact: the failure
           # this prevents is a new tag landing beside an old digest, which
           # reports the new version on the pod and serves the old bytes.
+          if [ -s "$RUNNER_TEMP/candidates.md" ]; then
+            { echo "### Candidates (never pushed)"; echo; echo "| identity | digest | platform | registry |"; echo "|---|---|---|---|";
+              cat "$RUNNER_TEMP/candidates.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ -s "$RUNNER_TEMP/pins.md" ]; then
             { echo "### Pins"; echo; echo "| image | digest |"; echo "|---|---|";
               cat "$RUNNER_TEMP/pins.md"; } >> "$GITHUB_STEP_SUMMARY"
@@ -2973,7 +3042,7 @@ jobs:
         # does.) The repo's OWN tag lane publishes to its registry; this only
         # mints the tag that starts it, so the publish credential stays where the
         # publish is.
-        if: env.HANZO_CI_ROLE == 'publish' && (steps.client.outputs.ran == '1' && steps.client.outputs.changed == '1' && github.event_name != 'pull_request')
+        if: env.HANZO_CI_ROLE == 'publish' && (steps.client.outputs.ran == '1' && steps.client.outputs.changed == '1' && github.event_name != 'pull_request') && env.HANZO_CI_RELEASE == 'true'
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
         run: |
@@ -3456,7 +3525,7 @@ jobs:
         # scope-miss on one is carried by the other. ONE pair for the estate: an
         # index account is a fact about the account, not about a repository, so it
         # is read from one name here rather than resealed per repo.
-        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag')
+        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag') && env.HANZO_CI_RELEASE == 'true'
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -3641,7 +3710,7 @@ jobs:
         # should reach the edge. Tying them meant a delegated build shipped the
         # image and left the site on its previous release, which is the half-roll
         # this lane exists to avoid.
-        if: env.HANZO_CI_TRUSTED == 'true' && (env.HANZO_CI_ROLE == 'publish' || (env.HANZO_CI_SHIP == 'true' && inputs.gates == ''))
+        if: env.HANZO_CI_TRUSTED == 'true' && (env.HANZO_CI_ROLE == 'publish' || (env.HANZO_CI_SHIP == 'true' && inputs.gates == '')) && env.HANZO_CI_RELEASE == 'true'
         env:
           API: ${{ vars.API_ENDPOINT || 'https://api.hanzo.ai' }}
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
@@ -3794,6 +3863,13 @@ jobs:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: test
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
       # The one gating job ships a run that ships nothing but sites.
       HANZO_CI_SHIP: 'true'
     steps: *steps
@@ -3813,6 +3889,13 @@ jobs:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: test
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
     steps: *steps
 
   cicd:
@@ -3869,6 +3952,13 @@ jobs:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: publish
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
       HANZO_CI_TESTED: ${{ needs.test.result == 'success' && 'success' || needs.test-amd64.result }}
       HANZO_CI_GATED: ${{ inputs.test-runners }}
     # The same steps as `test`; HANZO_CI_ROLE decides which of them run here.
@@ -3887,5 +3977,12 @@ jobs:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: verify
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
       HANZO_CI_RELEASED: ${{ needs.test-amd64.outputs.released || needs.cicd.outputs.released }}
     steps: *steps
