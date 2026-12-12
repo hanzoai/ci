@@ -2460,8 +2460,8 @@ jobs:
           # door takes ONE git address and resolves nothing: state the commit and
           # the image is of the commit that was tested, not of whatever the
           # branch points at by the time the builder gets there.
-          # Self-hosted LAN runners connect to gitd over internal HTTP (e.g.
-          # http://10.43.92.88:3030), which the external build door refuses
+          # Self-hosted runners may connect to the forge over internal HTTP,
+          # which the external build door refuses
           # (`repo.url must use https`). Normalize any non-HTTPS forge URL to the
           # public HTTPS forge address.
           SERVER="${GITHUB_SERVER_URL:-https://github.com}"
