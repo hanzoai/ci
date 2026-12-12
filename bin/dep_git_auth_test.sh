@@ -14,11 +14,11 @@ no() { echo "FAIL $1"; fail=1; }
 
 mkdir -p "$tmp/proxy/github.com/luxfi/onproxy/@v" "$tmp/gh"
 echo '{}' > "$tmp/proxy/github.com/luxfi/onproxy/@v/v1.0.0.info"
-git init -q --bare "$tmp/gh/anon.git"
+mkdir -p "$tmp/gh/luxfi"; git init -q --bare "$tmp/gh/luxfi/anon.git"
 w="$tmp/w"; git init -q "$w"
-( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/anon.git" HEAD:refs/heads/main v1.0.0 )
+( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/luxfi/anon.git" HEAD:refs/heads/main v1.0.0 )
 gc="$tmp/gitconfig"
-printf '[url "file://%s/gh/anon.git"]\n\tinsteadOf = https://github.com/luxfi/anon.git\n' "$tmp" > "$gc"
+: > "$gc"
 printf 'module x\n\nrequire (\n\tgithub.com/luxfi/onproxy v1.0.0\n\tgithub.com/luxfi/anon v1.0.0\n)\n' > "$tmp/open.mod"
 printf 'module x\n\nrequire (\n\tgithub.com/luxfi/anon v1.0.0\n\tgithub.com/luxfi/hidden v1.0.0\n\tgithub.com/hanzoai/own v1.0.0\n)\n' > "$tmp/hidden.mod"
 
@@ -27,7 +27,7 @@ run() {
   name=$1; mod=$2; shift 2
   cfg="$tmp/$name.cfg"; genv="$tmp/$name.env"; : > "$genv"
   ( cd "$tmp" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 \
-      GOPROXY="file://$tmp/proxy" RUNNER_TEMP="$tmp" CFG="$cfg" GOMOD="$tmp/$mod" OWNER=hanzoai \
+      HANZO_GIT_ORIGIN="file://$tmp/gh" GOPROXY="file://$tmp/proxy" RUNNER_TEMP="$tmp" CFG="$cfg" GOMOD="$tmp/$mod" OWNER=hanzoai \
       SEEN="hanzoai luxfi" GITHUB_ENV="$genv" "$@" bash "$D" ) > "$tmp/$name.out" 2>&1
   echo $? > "$tmp/$name.rc"
 }
