@@ -133,11 +133,11 @@ test:
       echo "OK: the runner image preseeds all $(printf '%s\n' "$want" | grep -c .) actions build.yml's steps name"
   - name: publish-waits
     # Superseded PR and non-tag branch runs cancel in-flight work to protect
-    # runner capacity; tag/release refs NEVER cancel (`!startsWith(github.ref, 'refs/tags/')`).
+    # runner capacity; the default branch and tags NEVER cancel (a cancelled publish can leave a partial release).
     run: |
       set -e
       f=.github/workflows/build.yml
-      want="cancel-in-progress: \${{ !startsWith(github.ref, 'refs/tags/') }}"
+      want="cancel-in-progress: \${{ github.event_name == 'pull_request' || (github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch) }}"
       for name in test test-amd64 test-advisory cicd; do
         job=$(awk -v j="  $name:" '$0==j{on=1;next} on&&/^  [a-z]/{exit} on{print}' "$f")
         [ -n "$job" ] || { echo "::error::cannot find job $name in $f"; exit 1; }
@@ -149,7 +149,7 @@ test:
         echo "::error::the test job's concurrency group omits matrix.runner: its legs would cancel each other"; exit 1; }
       n=$(grep -c '^    concurrency:$' "$f")
       [ "$n" = 4 ] || { echo "::error::$f has $n job-level concurrency blocks, want 4 (test, test-amd64, test-advisory, cicd)"; exit 1; }
-      echo "OK: gate and publish jobs cancel superseded PR/branch runs and never cancel tags"
+      echo "OK: gate and publish jobs cancel superseded PR/non-default-branch runs and never cancel the default branch or tags"
   - name: dep-git-auth
     # Scoped read-only dependency auth: zero unauthenticated insteadOf rewrites,
     # zero forge.hanzo.ai rewrites, zero URL-embedded credentials, strict separation
