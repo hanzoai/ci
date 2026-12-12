@@ -144,6 +144,9 @@ test:
         got=$(printf '%s\n' "$job" | grep -E '^      cancel-in-progress:' | sed 's/^ *//')
         [ "$got" = "$want" ] || { echo "::error::job $name concurrency reads [$got], want [$want]"; exit 1; }
       done
+      # The matrix job's legs must not share one group: each would cancel its sibling.
+      awk '/^  test:$/{on=1;next} on&&/^  [a-z]/{exit} on&&/^      group: /&&/matrix[.]runner/{f=1} END{exit !f}' "$f" || {
+        echo "::error::the test job's concurrency group omits matrix.runner: its legs would cancel each other"; exit 1; }
       n=$(grep -c '^    concurrency:$' "$f")
       [ "$n" = 4 ] || { echo "::error::$f has $n job-level concurrency blocks, want 4 (test, test-amd64, test-advisory, cicd)"; exit 1; }
       echo "OK: gate and publish jobs cancel superseded PR/branch runs and never cancel tags"
