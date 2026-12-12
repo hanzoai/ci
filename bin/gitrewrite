@@ -7,7 +7,7 @@
 # "https://github.com/<org>/"` sends every dependency fetch of that org to a
 # host behind REQUIRE_SIGNIN_VIEW with nothing to sign in with, so a module
 # GitHub would serve anonymously fails with `could not read Username`. A rewrite
-# to the forge must carry its credential (userinfo, or an http extraheader) and
+# to the forge must be process-scoped (GIT_CONFIG_COUNT) or carry its credential (userinfo, or an http extraheader) and
 # be scoped to the repo it exists for; bin/gomodroute writes exactly that.
 set -uo pipefail
 cd "${1:-.}"
@@ -18,8 +18,14 @@ for f in $(printf '%s\n' $files | sort -u); do
   while IFS=: read -r n line; do
     case "$line" in *insteadOf*) ;; *) continue ;; esac
     case "$line" in [[:space:]]*'#'*|'#'*) continue ;; esac
-    echo "$line" | grep -qE 'https://(forge|git)[.]hanzo[.]ai/' || continue
-    echo "$line" | grep -qE 'https://[^/" ]+@(forge|git)[.]hanzo[.]ai/' && continue
+    # Only the rewrite TARGET (left of insteadOf) matters: `insteadOf "https://forge..."`
+    # maps the forge back to GitHub and sends nothing to the forge.
+    # A rewrite carried in GIT_CONFIG_KEY_n lives in one process's environment,
+    # not in a config file or an image layer: it is scoped, so it is allowed.
+    case "$line" in *GIT_CONFIG_KEY_[0-9]*) continue ;; esac
+    to=${line%%insteadOf*}
+    echo "$to" | grep -qE 'https://(forge|git)[.]hanzo[.]ai/' || continue
+    echo "$to" | grep -qE 'https://[^/" ]+@(forge|git)[.]hanzo[.]ai/' && continue
     echo "::error file=$f,line=$n::credential-less insteadOf to the forge: dependency fetches of that org fail with 'could not read Username'. Remove it (public modules resolve from the proxy or GitHub), or authenticate it per repo with a BuildKit secret; the reusable's bin/gomodroute does this for the test gate."
     bad=1
   done < <(grep -n . "$f" | sed 's/^\([0-9]*\):/\1:/')
