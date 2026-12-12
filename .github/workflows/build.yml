@@ -285,8 +285,10 @@ jobs:
     # that is gone reads as one. The predicate is spelled identically at every
     # use; hanzo.yml `fork-is-sandboxed` holds it to that.
     if: join(fromJson(inputs.test-runners), ',') != 'linux-amd64'
+    # A superseded run is cancelled, a tag run never. The group names the matrix
+    # leg: legs sharing one group would cancel each other.
     concurrency:
-      group: hanzoai-ci-gate-${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.gates || 'all' }}-${{ inputs.scope || 'all' }}
+      group: hanzoai-ci-gate-${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.gates || 'all' }}-${{ inputs.scope || 'all' }}-${{ matrix.runner }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: true
