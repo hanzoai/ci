@@ -545,6 +545,34 @@ pass their labels:
     secrets: inherit
 ```
 
+### Stages
+
+One run walks these stages in order. A pull request (any `pull_request*` event,
+fork or not) stops at `sign`; only a release-authorized run continues.
+
+| stage | where | pull request | release |
+|---|---|---|---|
+| build | `test` / `test-amd64`: toolchains, `binaries:` cross-compile | yes | yes |
+| test | `test`: hanzo.yml `test:`, invariants | yes | yes |
+| security | `test`: commit-message and structural gates | yes | yes |
+| package | `cicd`, Build step: image built from the same Dockerfile, args and secrets | candidate, one native arch, OCI archive on the runner | pushed, all platforms |
+| sign | same step: SBOM + max-mode provenance attached | yes | per the build door / buildx |
+| release-authorization | step `Release authorization`, `HANZO_CI_RELEASE` | `candidate` | `release` |
+| publish | registry login, build door, client tag, PyPI, sites | never | yes |
+| deploy | site publish, universe pins printed for the human | never | yes |
+| live acceptance | `verify` (hanzo.yml `verify:`) | never (needs a release) | yes |
+
+A candidate's identity is `<repo>:sha-<full 40-hex commit>`; it is written to
+an OCI archive on the runner and **pushed nowhere**: no restricted staging
+registry exists (the cluster registry is read-only, `oci.hanzo.ai` mirrors
+ghcr, ghcr is the release registry). The digest is in the job summary.
+No semver, tag or pin moves, and no push credential is logged in.
+
+Release is authorized by a non-PR event (a push, a tag, a dispatch is made by
+an identity with write access: a tag still names the version) and the org or
+repo variable `HANZO_CI_RELEASE` not being `false`. Set it `false` to freeze
+publishing for a repo or the org.
+
 ### Pull requests from forks
 
 A pull request whose head repository is not the caller's own (a fork, or a

@@ -210,6 +210,29 @@ test:
       grep '^      - name: Delegate build to the runner (mode=delegate)$' -A80 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_TRUSTED == 'true'" || {
         echo "::error::the delegate step does not require HANZO_CI_TRUSTED — a fork could reach the build door"; exit 1; }
       echo "OK: $n job(s) route a fork to an ephemeral runner, every secret is guarded, publish and advisory skip it"
+  - name: pr-publishes-nothing
+    # A pull request is a candidate: built, tested, attested, and published
+    # nowhere. Every step that writes outside the runner (a registry login, the
+    # build door, a client tag, PyPI, a site) requires HANZO_CI_RELEASE, which is
+    # false for any pull_request event, and the one image step diverts a pull
+    # request to an OCI archive before its `--push`.
+    run: |
+      set -e
+      f=.github/workflows/build.yml
+      for s in 'Log in to GHCR (the KMS ghcr token, else the automatic token)' \
+               'GHCR push credential (KMS write:packages token)' \
+               'Delegate build to the runner (mode=delegate)' \
+               'Client — commit the projection and cut the patch' \
+               'Publish to PyPI (per hanzo.yml)' \
+               'Publish site (per hanzo.yml)'; do
+        grep -F "      - name: $s" -A200 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_RELEASE == 'true'" || {
+          echo "::error::step '$s' does not require HANZO_CI_RELEASE — a pull request could publish through it"; exit 1; }
+      done
+      [ "$(grep -c '^      HANZO_CI_RELEASE: ' "$f")" = "$(grep -c '^      HANZO_CI_TRUSTED: ' "$f")" ] || {
+        echo "::error::a job lacks HANZO_CI_RELEASE"; exit 1; }
+      awk '/^      - name: Build & push images/{on=1;next} on&&/^      - name: /{on=0} on&&/^            docker buildx build .* --push /{push=NR} on&&/^              continue$/{cont=NR} END{exit !(cont && push && cont<push)}' "$f" || {
+        echo "::error::the image step reaches --push before the pull-request branch diverts"; exit 1; }
+      echo "OK: a pull request reaches no publish step"
   - name: inputs-are-strings
     # EVERY workflow_call input is `type: string`, and carries a default.
     #
