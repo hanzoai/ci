@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# forgepr — qualify a GitHub pull request natively: mirror its head to a branch
+# on the repo's NATIVE forge twin and open or update the forge pull request, so
+# the forge's `pull_request` run (the native checks) happens before any merge.
+#
+#   forgepr [-n] <owner/repo> [<github-pr-number>...]   (default: every open PR)
+#
+#   GITHUB_TOKEN   read access to the GitHub repo (gh api)
+#   FORGE_TOKEN    a Hanzo IAM JWT for git.hanzo.ai (the forge takes no PAT)
+#   -n             print the plan and change nothing
+#
+# The forge branch is `gh/pr-<n>`: namespaced so it can never collide with a
+# real branch, force-updated because it is a mirror of the GitHub head, and
+# deleted with the PR. The forge PR's base is the forge default branch.
+#
+# It refuses a pull-mirror twin: Gitea-family forges disallow pull requests on
+# a mirror (CanEnablePulls is false), so a repo must be NATIVE on the forge for
+# a PR to exist there. Converting a mirror is the owner's decision, not this
+# script's. A fork PR is skipped: its head is code no member wrote.
+#
+# Home: this is the logic cloud's sync plane should run on a GitHub
+# `pull_request` webhook (apps/provider/github_webhook.go, beside the push
+# handler that already fast-forwards the native twin); the script is its
+# reference and the way to run it by hand.
+set -euo pipefail
+plan=0; [ "${1:-}" = -n ] && { plan=1; shift; }
+repo=${1:?usage: forgepr [-n] <owner/repo> [pr...]}; shift
+forge=${FORGE_URL:-https://git.hanzo.ai}
+: "${GITHUB_TOKEN:?}" "${FORGE_TOKEN:?}"
+fapi() { curl -fsS -H "Authorization: Bearer $FORGE_TOKEN" -H 'Content-Type: application/json' "$@"; }
+
+info=$(fapi "$forge/v1/repos/$repo") || { echo "forgepr: $repo is not on the forge" >&2; exit 1; }
+[ "$(jq -r .mirror <<<"$info")" = false ] || { echo "forgepr: $repo is a pull mirror on the forge; pull requests cannot exist there. It must be native first." >&2; exit 1; }
+base=$(jq -r .default_branch <<<"$info")
+
+prs=("$@")
+if [ ${#prs[@]} = 0 ]; then
+  mapfile -t prs < <(GH_TOKEN=$GITHUB_TOKEN gh api "repos/$repo/pulls?state=open&per_page=100" --jq '.[].number')
+fi
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+git init -q "$work/r"; cd "$work/r"
+auth=$(printf 'x-access-token:%s' "$FORGE_TOKEN" | base64 | tr -d '\n')
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+for n in "${prs[@]}"; do
+  pr=$(GH_TOKEN=$GITHUB_TOKEN gh api "repos/$repo/pulls/$n")
+  [ "$(jq -r '.head.repo.full_name' <<<"$pr")" = "$repo" ] || { echo "#$n: fork head, skipped"; continue; }
+  sha=$(jq -r .head.sha <<<"$pr"); title=$(jq -r .title <<<"$pr"); br="gh/pr-$n"
+  if [ $plan = 1 ]; then echo "#$n: $sha -> $forge/$repo $br, PR into $base"; continue; fi
+  git fetch -q "https://x-access-token:$GITHUB_TOKEN@github.com/$repo.git" "$sha"
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" \
+    git push -q --force "$forge/$repo.git" "FETCH_HEAD:refs/heads/$br"
+  have=$(fapi "$forge/v1/repos/$repo/pulls?state=open&limit=50" | jq -r --arg b "$br" '.[]|select(.head.ref==$b)|.number' | head -1)
+  if [ -z "$have" ]; then
+    body=$(jq -nc --arg h "$br" --arg b "$base" --arg t "$title" --arg d "Native qualification of github.com/$repo/pull/$n. Do not merge here." '{head:$h,base:$b,title:$t,body:$d}')
+    num=$(fapi -X POST -d "$body" "$forge/v1/repos/$repo/pulls" | jq -r .number)
+    echo "#$n: opened forge PR #$num at ${sha:0:10}"
+  else
+    echo "#$n: forge PR #$have updated to ${sha:0:10}"
+  fi
+done
