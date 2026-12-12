@@ -30,6 +30,19 @@ proxy=${GOPROXY:-https://proxy.golang.org}; proxy=${proxy%%[,|]*}
 case "$proxy" in direct|off|'') proxy=https://proxy.golang.org ;; esac
 export GIT_TERMINAL_PROMPT=0
 
+# "Anonymously readable" must mean readable by a stranger. A developer machine or
+# runner carries a stored credential (credential helper, keychain, askpass, an ssh
+# agent, a global url rewrite) that makes a private repo look public, so the probe
+# runs git in an environment with none of them.
+GIT=$(command -v git) || { echo "::error::gomodroute: git not found" >&2; exit 1; }
+scrub=$(mktemp -d); trap 'rm -rf "$scrub"' EXIT
+origin=${HANZO_GIT_ORIGIN:-https://github.com}
+anon() {
+  env -i PATH="$(dirname "$GIT"):/usr/bin:/bin" HOME="$scrub" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false \
+    "$GIT" -c credential.helper= ls-remote --exit-code "$1" "$2" >/dev/null 2>&1
+}
+
 priv=""; rc=0
 for o in $ns; do
   grep -oE "github[.]com/${o}/[A-Za-z0-9._-]+ v[0-9][^ ]*" "$gomod" | sort -u | while read -r m v; do
@@ -38,7 +51,7 @@ for o in $ns; do
 done | sort -u | while read -r m v; do
   curl -sf -o /dev/null --max-time 15 "$proxy/$m/@v/$v.info" && continue
   root=$m
-  if GIT_CONFIG_COUNT=0 git ls-remote --exit-code "https://$root.git" "refs/tags/$v" >/dev/null 2>&1; then
+  if anon "$origin/${root#github.com/}.git" "refs/tags/$v"; then
     echo "P $m" ; continue
   fi
   if [ -z "${HANZO_DEP_TOKEN:-}" ]; then

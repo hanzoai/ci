@@ -10,12 +10,12 @@ ok() { printf 'ok    %s\n' "$1"; }
 no() { printf 'FAIL  %s\n' "$1"; fail=1; }
 mkdir -p "$tmp/proxy/github.com/luxfi/onproxy/@v" "$tmp/gh"
 echo '{}' > "$tmp/proxy/github.com/luxfi/onproxy/@v/v1.0.0.info"
-git init -q --bare "$tmp/gh/anon.git"
-w="$tmp/w"; git init -q "$w"; ( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/anon.git" HEAD:refs/heads/main v1.0.0 )
+mkdir -p "$tmp/gh/luxfi"; git init -q --bare "$tmp/gh/luxfi/anon.git"
+w="$tmp/w"; git init -q "$w"; ( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/luxfi/anon.git" HEAD:refs/heads/main v1.0.0 )
 gc="$tmp/gitconfig"
-printf '[url "file://%s/gh/anon.git"]\n\tinsteadOf = https://github.com/luxfi/anon.git\n' "$tmp" > "$gc"
+: > "$gc"
 printf 'module x\n\nrequire (\n\tgithub.com/luxfi/onproxy v1.0.0\n\tgithub.com/luxfi/anon v1.0.0\n)\n' > "$tmp/go.mod"
-run() { GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
+run() { HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
 
 : > "$tmp/out.cfg"
 out=$(run bash "$R" "$tmp/go.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
@@ -42,4 +42,30 @@ printf 'RUN git config --global url."https://x-access-token:$(cat /run/secrets/t
 bash "$L" "$tmp/d" >/dev/null 2>&1 && ok "gitrewrite accepts a rewrite FROM the forge to GitHub" || no "gitrewrite refused a forge-to-GitHub rewrite"
 printf '  GIT_CONFIG_KEY_0: "url.https://git.hanzo.ai/luxfi/.insteadOf"\n' > "$tmp/d/Dockerfile"
 bash "$L" "$tmp/d" >/dev/null 2>&1 && ok "gitrewrite accepts a process-scoped GIT_CONFIG_COUNT rewrite" || no "gitrewrite refused a process-scoped rewrite"
+
+# The probe is scrubbed: a stored credential or a global rewrite on the machine must
+# not make a repo look public. Here the machine's global config (which the probe must
+# not read) rewrites the hidden repo's URL to a readable one; a leaky probe finds it.
+printf 'module x\n\nrequire github.com/luxfi/hidden v1.0.0\n' > "$tmp/hidden.mod"
+cp -R "$tmp/gh/luxfi/anon.git" "$tmp/gh/luxfi/hidden.git"; rm -rf "$tmp/gh/luxfi/hidden.git"
+printf '[url "file://%s/gh/luxfi/anon.git"]\n\tinsteadOf = file://%s/gh/luxfi/hidden.git\n' "$tmp" "$tmp" > "$gc"
+: > "$tmp/out.cfg"
+run bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg" >/dev/null 2>"$tmp/err"; rc=$?
+[ "$rc" = 1 ] && ok "a global git rewrite on the machine does not make a repo look public" || no "global config leaked into the probe (rc=$rc)"
+
+# Observe the environment the probe's git actually runs in.
+mkdir "$tmp/shim"; real=$(command -v git)
+cat > "$tmp/shim/git" <<EOS
+#!/bin/sh
+{ echo "ARGS: \$*"; env; } > "$tmp/seen"
+exec "$real" "\$@"
+EOS
+chmod +x "$tmp/shim/git"
+: > "$tmp/out.cfg"
+HOME=/leaky/home GIT_ASKPASS=/leaky/askpass SSH_AUTH_SOCK=/leaky/agent GH_TOKEN=leaky-gh GITHUB_TOKEN=leaky-gh2 PATH="$tmp/shim:$PATH" \
+  HANZO_GIT_ORIGIN="file://$tmp/gh" GOPROXY="file://$tmp/proxy" bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg" >/dev/null 2>&1
+if grep -q 'credential.helper=' "$tmp/seen" && grep -qx 'GIT_CONFIG_GLOBAL=/dev/null' "$tmp/seen" && grep -qx 'GIT_CONFIG_NOSYSTEM=1' "$tmp/seen" \
+   && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/seen" && ! grep -qE 'leaky|GIT_ASKPASS|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN' "$tmp/seen"; then
+  ok "the probe's git has no credential helper, askpass, ssh agent, token, home or global config"
+else no "probe environment leaks: $(cat "$tmp/seen" 2>/dev/null | grep -E 'ARGS|HOME|leaky|ASKPASS|SSH|GIT_CONFIG')"; fi
 exit $fail
