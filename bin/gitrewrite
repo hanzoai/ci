@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# gitrewrite — refuse a credential-less git URL rewrite to the forge.
+#
+#   gitrewrite [dir]     scans Dockerfile*, hanzo.yml, .github|.hanzo workflows
+#
+# `git config --global url."https://forge.hanzo.ai/<org>/".insteadOf
+# "https://github.com/<org>/"` sends every dependency fetch of that org to a
+# host behind REQUIRE_SIGNIN_VIEW with nothing to sign in with, so a module
+# GitHub would serve anonymously fails with `could not read Username`. A rewrite
+# to the forge must carry its credential (userinfo, or an http extraheader) and
+# be scoped to the repo it exists for; bin/gomodroute writes exactly that.
+set -uo pipefail
+cd "${1:-.}"
+bad=0
+files=$(ls Dockerfile* hanzo.yml .github/workflows/*.yml .hanzo/workflows/*.yml .hanzo/ci/*.sh 2>/dev/null; find . -name 'Dockerfile*' -not -path './node_modules/*' -not -path './.git/*' 2>/dev/null | sed 's|^\./||')
+for f in $(printf '%s\n' $files | sort -u); do
+  [ -f "$f" ] || continue
+  while IFS=: read -r n line; do
+    case "$line" in *insteadOf*) ;; *) continue ;; esac
+    case "$line" in [[:space:]]*'#'*|'#'*) continue ;; esac
+    echo "$line" | grep -qE 'https://(forge|git)[.]hanzo[.]ai/' || continue
+    echo "$line" | grep -qE 'https://[^/" ]+@(forge|git)[.]hanzo[.]ai/' && continue
+    echo "::error file=$f,line=$n::credential-less insteadOf to the forge: dependency fetches of that org fail with 'could not read Username'. Remove it (public modules resolve from the proxy or GitHub), or authenticate it per repo with a BuildKit secret; the reusable's bin/gomodroute does this for the test gate."
+    bad=1
+  done < <(grep -n . "$f" | sed 's/^\([0-9]*\):/\1:/')
+done
+exit $bad

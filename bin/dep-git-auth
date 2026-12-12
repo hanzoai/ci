@@ -12,15 +12,13 @@ set -uo pipefail
 CFG="${CFG:-${RUNNER_TEMP:-/tmp}/gitconfig-dep-read}"
 GOMOD="${GOMOD:-}"
 OWNER="${OWNER:-}"
-FORGE_HOST="${FORGE_HOST:-https://git.hanzo.ai}"
-FORGE_HOST="${FORGE_HOST%/}"
 
-# Dedicated read-only dependency token takes strict precedence over the job's forge bearer.
-# Publish/deploy tokens (GHCR_TOKEN, HANZO_DEPLOY_TOKEN, GIT_PUSH_TOKEN) are never consulted.
-DEP_FORGE_TOKEN="${HANZO_DEP_READ_TOKEN:-${HANZO_API_TOKEN:-}}"
-if [ -n "$DEP_FORGE_TOKEN" ]; then
-  echo "::add-mask::$DEP_FORGE_TOKEN"
-fi
+# The read-only dependency identity (HANZO_DEP_TOKEN, minted from KMS GIT_DEP_CLIENT_ID/_SECRET,
+# or the HANZO_DEP_READ_TOKEN secret). The publish/deploy identity (HANZO_API_TOKEN,
+# GHCR_TOKEN, HANZO_DEPLOY_TOKEN, GIT_PUSH_TOKEN) is never consulted.
+HANZO_DEP_TOKEN="${HANZO_DEP_TOKEN:-${HANZO_DEP_READ_TOKEN:-}}"
+export HANZO_DEP_TOKEN
+[ -z "$HANZO_DEP_TOKEN" ] || echo "::add-mask::$HANZO_DEP_TOKEN"
 
 # Always enforce non-interactive git and suppress host/system config leakage.
 if [ -n "${GITHUB_ENV:-}" ]; then
@@ -69,16 +67,6 @@ has_mod_org() {
   [ -n "$GOMOD" ] && [ -f "$GOMOD" ] && grep -q "github[.]com/${org}/" "$GOMOD" 2>/dev/null
 }
 
-write_forge_read_scope() {
-  local org=$1 tok=$2
-  [ -n "$tok" ] || return 1
-  {
-    printf '[url "%s/%s/"]\n\tinsteadOf = https://github.com/%s/\n' "$FORGE_HOST" "$org" "$org"
-    printf '[http "%s/%s/"]\n\textraHeader = Authorization: Bearer %s\n' "$FORGE_HOST" "$org" "$tok"
-  } >> "$CFG"
-  wrote=1
-}
-
 write_github_read_scope() {
   local org=$1 tok=$2 b64
   [ -n "$tok" ] || return 1
@@ -87,21 +75,12 @@ write_github_read_scope() {
   wrote=1
 }
 
+# Owners GitHub cannot serve with an installation token are routed per MODULE by
+# bin/gomodroute: proxy, then anonymous GitHub, then the forge for that one repo only.
+routeowners=""
 for o in $seen; do
   case "$o" in
-    luxfi|luxwallet|zap-proto)
-      # Flagged orgs resolve via canonical git.hanzo.ai mirrors ONLY when a read-only
-      # forge credential is present. Never emit an unauthenticated insteadOf rewrite.
-      if has_mod_org "$o"; then
-        if [ -n "$DEP_FORGE_TOKEN" ]; then
-          write_forge_read_scope "$o" "$DEP_FORGE_TOKEN"
-          echo "github.com/$o modules routed via $FORGE_HOST/$o (scoped read auth)"
-        else
-          echo "github.com/$o: no read-only forge token — skipping insteadOf rewrite (public proxy/direct only)"
-        fi
-      fi
-      continue
-      ;;
+    luxfi|luxwallet|zap-proto) has_mod_org "$o" && routeowners="$routeowners $o"; continue ;;
   esac
 
   tok=""
@@ -119,11 +98,18 @@ for o in $seen; do
   if [ -n "$tok" ]; then
     write_github_read_scope "$o" "$tok"
     echo "github.com/$o modules authenticated (read-only header)"
-  elif has_mod_org "$o" && [ -n "$DEP_FORGE_TOKEN" ]; then
-    write_forge_read_scope "$o" "$DEP_FORGE_TOKEN"
-    echo "github.com/$o modules routed via $FORGE_HOST/$o (scoped read fallback)"
+  elif has_mod_org "$o"; then
+    routeowners="$routeowners $o"
   fi
 done
+
+if [ -n "${routeowners# }" ] && [ -n "$GOMOD" ] && [ -f "$GOMOD" ]; then
+  gomodroute_cmd="${CI_HOME:+$CI_HOME/bin/gomodroute}"
+  [ -n "$gomodroute_cmd" ] || gomodroute_cmd="$(dirname "$0")/gomodroute"
+  before=$(wc -c < "$CFG" | tr -d ' ')
+  HANZO_NS="${routeowners# }" bash "$gomodroute_cmd" "$GOMOD" "$CFG" >/dev/null || exit 1
+  [ "$(wc -c < "$CFG" | tr -d ' ')" = "$before" ] || wrote=1
+fi
 
 if [ "$wrote" = 1 ]; then
   if [ -n "${GITHUB_ENV:-}" ]; then

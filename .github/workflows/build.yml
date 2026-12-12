@@ -494,7 +494,7 @@ jobs:
           # Naming the list here also makes the release order self-announcing: a
           # pipeline that has grown a tool refuses at step one, and says which ref
           # it read and what was missing from it.
-          need="agent apptoken cache certclaims conflictmarkers gocache gover ignoretracked imgplat imgtags imgver jscache kms modsize narrative publishable rollback site sites smoke vendormark"
+          need="agent apptoken cache certclaims conflictmarkers gitrewrite gocache gomodroute gover ignoretracked imgplat imgtags imgver jscache kms modsize narrative publishable rollback site sites smoke vendormark"
           # When hanzoai/ci runs its own reusable via `./.github/workflows/build.yml`
           # (no external pin), the checked-out workspace IS this workflow's commit —
           # including any tool added in this PR before any tag or mirror carries it.
@@ -622,6 +622,7 @@ jobs:
           "$RUNNER_TEMP/ci/bin/conflictmarkers" .
           "$RUNNER_TEMP/ci/bin/vendormark" .
           "$RUNNER_TEMP/ci/bin/certclaims" .
+          "$RUNNER_TEMP/ci/bin/gitrewrite" .
           # A repo that declares submodules and did not fetch them builds a tree
           # with a hole in it — the directory is empty, everything else compiles,
           # and the artifact ships incomplete. `submodules:` defaults to
@@ -1051,6 +1052,19 @@ jobs:
           # set, and a Dockerfile that never mounts the secret cannot notice.
           PACKAGE_TOKEN=$(get PACKAGE_TOKEN)
           if [ -n "$PACKAGE_TOKEN" ]; then echo "::add-mask::$PACKAGE_TOKEN"; echo "PACKAGE_TOKEN=$PACKAGE_TOKEN" >> "$GITHUB_ENV"; fi
+          # The read-only DEPENDENCY identity: a Hanzo IAM service identity
+          # (client credentials sealed in KMS as GIT_DEP_CLIENT_ID/_SECRET) that can
+          # read git.hanzo.ai and nothing else. It is exchanged here for a
+          # short-lived token and used only by bin/gomodroute; it is not the
+          # publish/deploy identity above, and no push or deploy step reads it.
+          DEP_ID=$(get GIT_DEP_CLIENT_ID || true); DEP_SECRET=$(get GIT_DEP_CLIENT_SECRET || true)
+          if [ -n "$DEP_ID" ] && [ -n "$DEP_SECRET" ]; then
+            echo "::add-mask::$DEP_SECRET"
+            DEP_TOKEN=$(curl -fsS -m 30 "${IAM_ENDPOINT:-https://hanzo.id}/v1/iam/oauth/token" -d grant_type=client_credentials \
+              --data-urlencode "client_id=$DEP_ID" --data-urlencode "client_secret=$DEP_SECRET" 2>/dev/null | jq -r '.access_token // empty' || true)
+            if [ -n "$DEP_TOKEN" ]; then echo "::add-mask::$DEP_TOKEN"; echo "HANZO_DEP_TOKEN=$DEP_TOKEN" >> "$GITHUB_ENV"
+            else echo "::warning::GIT_DEP_CLIENT_ID/SECRET are sealed but the IAM exchange failed; forge-only dependencies will be refused"; fi
+          fi
           KUBECONFIG_B64=$(get KUBECONFIG)
           if [ -n "$KUBECONFIG_B64" ]; then echo "$KUBECONFIG_B64" | base64 -d > "$RUNNER_TEMP/kubeconfig"; echo "kubeconfig=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_OUTPUT"; fi
           # The REGISTRY credential, and it is fetched UNCONDITIONALLY because
