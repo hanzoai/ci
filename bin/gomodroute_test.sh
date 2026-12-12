@@ -38,4 +38,8 @@ mkdir "$tmp/d"; printf 'RUN git config --global url."https://forge.hanzo.ai/luxf
 bash "$L" "$tmp/d" >/dev/null 2>&1 && no "gitrewrite accepted a credential-less forge rewrite" || ok "gitrewrite refuses a credential-less forge rewrite"
 printf 'RUN git config --global url."https://x:$(cat /run/secrets/t)@git.hanzo.ai/luxfi/".insteadOf "https://github.com/luxfi/"\n' > "$tmp/d/Dockerfile"
 bash "$L" "$tmp/d" >/dev/null 2>&1 && ok "gitrewrite accepts a credentialed rewrite" || no "gitrewrite refused a credentialed rewrite"
+printf 'RUN git config --global url."https://x-access-token:$(cat /run/secrets/t)@github.com/hanzoai/".insteadOf "https://forge.hanzo.ai/hanzoai/"\n' > "$tmp/d/Dockerfile"
+bash "$L" "$tmp/d" >/dev/null 2>&1 && ok "gitrewrite accepts a rewrite FROM the forge to GitHub" || no "gitrewrite refused a forge-to-GitHub rewrite"
+printf '  GIT_CONFIG_KEY_0: "url.https://git.hanzo.ai/luxfi/.insteadOf"\n' > "$tmp/d/Dockerfile"
+bash "$L" "$tmp/d" >/dev/null 2>&1 && ok "gitrewrite accepts a process-scoped GIT_CONFIG_COUNT rewrite" || no "gitrewrite refused a process-scoped rewrite"
 exit $fail
