@@ -564,6 +564,11 @@ test:
     # and a multi-module repo is judged by its NEAREST go.mod. Offline and
     # deterministic: temp dirs, no registry, no network.
     run: bash bin/gover_test.sh
+  - name: gomodroute
+    # How go reaches a Hanzo module the proxy lacks: anonymous GitHub first, a
+    # per-repo credentialed forge route only where that is the sole path, a named
+    # refusal otherwise; and the lint that refuses a credential-less forge rewrite.
+    run: bash bin/gomodroute_test.sh && bin/gitrewrite .
   - name: sitepublish
     # bin/sitepublish is the whole of the `site:` lane: it publishes through
     # cloud's own routes, on the credentials KMS actually issues per org.

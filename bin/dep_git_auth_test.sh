@@ -1,82 +1,67 @@
 #!/usr/bin/env bash
-# Offline tests for bin/dep-git-auth:
-# - Never emits unauthenticated insteadOf rewrites (nor any forge.hanzo.ai rewrite).
-# - Never embeds credentials in URLs or echoes secrets to stdout/stderr.
-# - Separates read-only dependency tokens from publish/deploy credentials.
-# - Enforces GIT_TERMINAL_PROMPT=0, GIT_CONFIG_NOSYSTEM=1, and 0600 file perms.
+# Offline tests for bin/dep-git-auth. The proxy is a file:// tree and "GitHub" is a
+# bare repo behind a git insteadOf. Run: bash bin/dep_git_auth_test.sh
+#  - the read-only dependency identity is the only credential the forge ever sees
+#  - a credential lands in a 0600 file as a header scoped to one URL: never in argv,
+#    a URL, stdout, or a credential-less insteadOf
+#  - GIT_TERMINAL_PROMPT=0 and GIT_CONFIG_NOSYSTEM=1 are always exported
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
-
+D="$(cd "$(dirname "$0")" && pwd)/dep-git-auth"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok() { echo "ok   $1"; }
 no() { echo "FAIL $1"; fail=1; }
 
-cat > "$tmp/go.mod" <<'EOF'
-module example.com/test
+mkdir -p "$tmp/proxy/github.com/luxfi/onproxy/@v" "$tmp/gh"
+echo '{}' > "$tmp/proxy/github.com/luxfi/onproxy/@v/v1.0.0.info"
+git init -q --bare "$tmp/gh/anon.git"
+w="$tmp/w"; git init -q "$w"
+( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/anon.git" HEAD:refs/heads/main v1.0.0 )
+gc="$tmp/gitconfig"
+printf '[url "file://%s/gh/anon.git"]\n\tinsteadOf = https://github.com/luxfi/anon.git\n' "$tmp" > "$gc"
+printf 'module x\n\nrequire (\n\tgithub.com/luxfi/onproxy v1.0.0\n\tgithub.com/luxfi/anon v1.0.0\n)\n' > "$tmp/open.mod"
+printf 'module x\n\nrequire (\n\tgithub.com/luxfi/anon v1.0.0\n\tgithub.com/luxfi/hidden v1.0.0\n\tgithub.com/hanzoai/own v1.0.0\n)\n' > "$tmp/hidden.mod"
 
-require (
-	github.com/luxfi/crypto v1.20.10
-	github.com/hanzoai/plans v1.4.14
-)
-EOF
+# run <name> <gomod> [VAR=value...]: dep-git-auth in a scratch dir with a clean environment.
+run() {
+  name=$1; mod=$2; shift 2
+  cfg="$tmp/$name.cfg"; genv="$tmp/$name.env"; : > "$genv"
+  ( cd "$tmp" && env -i PATH="$PATH" HOME="$tmp" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 \
+      GOPROXY="file://$tmp/proxy" RUNNER_TEMP="$tmp" CFG="$cfg" GOMOD="$tmp/$mod" OWNER=hanzoai \
+      SEEN="hanzoai luxfi" GITHUB_ENV="$genv" "$@" bash "$D" ) > "$tmp/$name.out" 2>&1
+  echo $? > "$tmp/$name.rc"
+}
 
-# 1. Without any read-only tokens, publish/deploy secrets are ignored and NO insteadOf is written.
-env_out="$tmp/env1"
-cfg1="$tmp/cfg1"
-out1=$(env -i PATH="$PATH" \
-  RUNNER_TEMP="$tmp" CFG="$cfg1" GOMOD="$tmp/go.mod" OWNER="hanzoai" \
-  GITHUB_ENV="$env_out" \
-  GHCR_TOKEN="secret-ghcr" HANZO_DEPLOY_TOKEN="secret-deploy" GIT_PUSH_TOKEN="secret-push" \
-  bash bin/dep-git-auth 2>&1)
-if [ ! -e "$cfg1" ] && grep -qx 'GIT_TERMINAL_PROMPT=0' "$env_out" && grep -qx 'GIT_CONFIG_NOSYSTEM=1' "$env_out" && ! grep -q 'GIT_CONFIG_GLOBAL=' "$env_out"; then
-  ok "no read token emits zero insteadOf rewrites and ignores publish/deploy tokens"
-else
-  no "no read token case failed: out=[$out1] env=[$(cat "$env_out")]"
-fi
-if echo "$out1" | grep -qE 'secret-ghcr|secret-deploy|secret-push'; then
-  no "publish/deploy secret leaked to output"
-else
-  ok "zero publish/deploy secret leakage"
-fi
+# 1. Nothing needs a credential: no config at all, prompts off.
+run open open.mod HANZO_API_TOKEN=publish-secret
+[ "$(cat "$tmp/open.rc")" = 0 ] && [ ! -e "$tmp/open.cfg" ] && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/open.env" && grep -qx 'GIT_CONFIG_NOSYSTEM=1' "$tmp/open.env" \
+  && ! grep -q 'GIT_CONFIG_GLOBAL=' "$tmp/open.env" \
+  && ok "proxy and anonymous modules need no config; prompts off" || no "open case: $(cat "$tmp/open.out")"
 
-# 2. Dedicated HANZO_DEP_READ_TOKEN takes precedence over HANZO_API_TOKEN and uses extraHeader (never token-in-URL).
-env_out2="$tmp/env2"
-cfg2="$tmp/cfg2"
-out2=$(env -i PATH="$PATH" \
-  RUNNER_TEMP="$tmp" CFG="$cfg2" GOMOD="$tmp/go.mod" OWNER="hanzoai" \
-  GITHUB_ENV="$env_out2" \
-  HANZO_DEP_READ_TOKEN="dep-ro-tok-123" HANZO_API_TOKEN="api-rw-tok-999" GIT_TOKEN="gh-ro-tok-456" \
-  bash bin/dep-git-auth 2>&1)
-perms=$(stat -c '%a' "$cfg2" 2>/dev/null || stat -f '%Lp' "$cfg2")
-if [ "$perms" = "600" ]; then
-  ok "generated gitconfig is 0600"
-else
-  no "expected 0600 perms, got $perms"
-fi
-if grep -q '\[http "https://git.hanzo.ai/luxfi/"\]' "$cfg2" \
-  && grep -q 'extraHeader = Authorization: Bearer dep-ro-tok-123' "$cfg2" \
-  && ! grep -q 'api-rw-tok-999' "$cfg2" \
-  && ! grep -q 'x-access-token:.*@' "$cfg2" \
-  && ! grep -q 'forge\.hanzo\.ai' "$cfg2"; then
-  ok "dedicated HANZO_DEP_READ_TOKEN scoped via extraHeader with zero URL tokens and zero forge.hanzo.ai"
-else
-  no "scoped dep token config mismatch:\n$(cat "$cfg2")"
-fi
-if grep -q '\[http "https://github.com/hanzoai/"\]' "$cfg2" && ! grep -q 'gh-ro-tok-456' "$cfg2"; then
-  ok "github.com owner uses Basic extraHeader without cleartext token in URL"
-else
-  no "github.com owner header check failed:\n$(cat "$cfg2")"
-fi
-if echo "$out2" | grep -v '^::add-mask::' | grep -qE 'dep-ro-tok-123|api-rw-tok-999|gh-ro-tok-456'; then
-  no "token leaked in non-mask output: $out2"
-else
-  ok "zero token leakage in stdout/stderr"
-fi
-if grep -qx "GIT_CONFIG_GLOBAL=$cfg2" "$env_out2" && grep -qx 'GIT_TERMINAL_PROMPT=0' "$env_out2"; then
-  ok "GITHUB_ENV exports GIT_CONFIG_GLOBAL and GIT_TERMINAL_PROMPT=0"
-else
-  no "GITHUB_ENV missing expected exports: $(cat "$env_out2")"
-fi
+# 2. A forge-only module and no read-only credential: refuse, naming it. The publish
+#    identity is present and must not be used as a substitute.
+run nodep hidden.mod HANZO_API_TOKEN=publish-secret GHCR_TOKEN=ghcr-secret
+[ "$(cat "$tmp/nodep.rc")" = 1 ] && grep -q 'github.com/luxfi/hidden@v1.0.0' "$tmp/nodep.out" \
+  && ! grep -q 'publish-secret\|ghcr-secret' "$tmp/nodep.out" \
+  && ok "forge-only module with no dependency credential refuses, naming it; publish identity unused" || no "nodep: rc=$(cat "$tmp/nodep.rc") $(cat "$tmp/nodep.out")"
+
+# 3. With the read-only identity: one repo routed, header scoped to that URL, 0600,
+#    only the read-only token in the file, never in a URL or output.
+run dep hidden.mod HANZO_DEP_READ_TOKEN=dep-ro-tok HANZO_API_TOKEN=publish-secret GIT_TOKEN=gh-own-tok
+cfg="$tmp/dep.cfg"
+perms=$(stat -c '%a' "$cfg" 2>/dev/null || stat -f '%Lp' "$cfg")
+dep64=$(printf 'x-access-token:dep-ro-tok' | base64 | tr -d '\n')
+own64=$(printf 'x-access-token:gh-own-tok' | base64 | tr -d '\n')
+[ "$(cat "$tmp/dep.rc")" = 0 ] && [ "$perms" = 600 ] && ok "config is 0600" || no "dep: rc=$(cat "$tmp/dep.rc") perms=$perms $(cat "$tmp/dep.out")"
+grep -qF "insteadOf = https://github.com/luxfi/hidden" "$cfg" && [ "$(grep -c insteadOf "$cfg")" = 1 ] \
+  && grep -qF "extraheader = Authorization: Basic $dep64" "$cfg" \
+  && ok "only the forge-only repo is rewritten, authenticated by the read-only identity" || no "dep route: $(cat "$cfg")"
+grep -qF "[http \"https://github.com/hanzoai/\"]" "$cfg" && grep -qF "extraHeader = Authorization: Basic $own64" "$cfg" \
+  && ! grep -q 'x-access-token:.*@' "$cfg" \
+  && ok "the owner's GitHub token is a scoped header, never URL userinfo" || no "owner header: $(cat "$cfg")"
+! grep -q 'publish-secret' "$cfg" && ! grep -v '^::add-mask::' "$tmp/dep.out" | grep -qE 'dep-ro-tok|publish-secret|gh-own-tok' \
+  && ok "no publish identity in the config; no token in output" || no "token leak"
+grep -qx "GIT_CONFIG_GLOBAL=$cfg" "$tmp/dep.env" && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/dep.env" \
+  && ok "GITHUB_ENV exports the config path and GIT_TERMINAL_PROMPT=0" || no "env: $(cat "$tmp/dep.env")"
 
 exit "$fail"
