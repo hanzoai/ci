@@ -84,9 +84,11 @@ for o in $seen; do
   esac
 
   tok=""
-  if [ "$o" = "$OWNER" ]; then
-    tok="${GIT_TOKEN:-}"
-  elif has_mod_org "$o" && [ -n "$apptoken_cmd" ]; then
+  # This owner's own read token is GIT_TOKEN when the job holds one (the publish
+  # job); a job that runs repository code holds none, so it is minted here like
+  # any other owner's.
+  [ "$o" != "$OWNER" ] || tok="${GIT_TOKEN:-}"
+  if [ -z "$tok" ] && has_mod_org "$o" && [ -n "$apptoken_cmd" ]; then
     if tok=$(bash "$apptoken_cmd" "$o" '{"contents":"read"}' 2>"$err_file") && [ -n "$tok" ]; then
       echo "::add-mask::$tok"
     else

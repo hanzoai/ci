@@ -49,7 +49,7 @@
 # BEST EFFORT: every failure is a notice and exit 0. A cache that cannot be read
 # is a cold build, never a red one.
 #
-# ENV: HANZO_API_TOKEN  the org's IAM bearer (the KMS step exports it)
+# ENV: HANZO_API_TOKEN  the org's IAM bearer; when unset, minted by bin/kms --token
 #      HANZO_API        https://api.hanzo.ai
 #      CACHE_BUCKET     ci-cache
 #      CACHE_PART       94371840 (90 MiB), the size of one uploaded part
@@ -91,7 +91,12 @@ out="${GITHUB_OUTPUT:-/dev/null}"
 say() { echo "cache: $*"; }
 skip() { echo "::notice::cache: $*"; [ "$cmd" = restore ] && echo "hit=miss" >> "$out"; exit 0; }
 
-[ -n "${HANZO_API_TOKEN:-}" ] || skip "no HANZO_API_TOKEN (the KMS login did not run), so there is no org store to use"
+# A job that runs repository code is not handed the org's bearer in its
+# environment. It reaches the store with one this process mints for itself
+# (bin/kms --token) and drops with the process.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[ -n "${HANZO_API_TOKEN:-}" ] || HANZO_API_TOKEN=$(bash "$here/kms" --token 2>/dev/null) || HANZO_API_TOKEN=
+[ -n "${HANZO_API_TOKEN:-}" ] || skip "no HANZO_API_TOKEN (no KMS credential reached this process), so there is no org store to use"
 for t in zstd tar curl jq sha256sum split xargs; do
   command -v "$t" >/dev/null 2>&1 || skip "$t is not on this runner"
 done

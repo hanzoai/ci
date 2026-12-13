@@ -213,6 +213,38 @@ test:
       grep '^      - name: Delegate build to the runner (mode=delegate)$' -A80 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_TRUSTED == 'true'" || {
         echo "::error::the delegate step does not require HANZO_CI_TRUSTED — a fork could reach the build door"; exit 1; }
       echo "OK: $n job(s) route a fork to an ephemeral runner, every secret is guarded, publish and advisory skip it"
+  - name: credentials-scoped
+    # What a job holds follows from what it runs. The KMS step exports the
+    # publish credentials only in its deploy mode (the publish job on a release
+    # event); the dependency identity leaves it as a step output and never enters
+    # the job environment; no gating job ships; and a step after the gate that
+    # spends the org's KMS client runs only on a push to the default branch,
+    # because repository code can alter the environment of every later step.
+    run: |
+      set -e
+      f=.github/workflows/build.yml
+      body=$(awk '/^      - name: Fetch credentials from KMS \(scoped/{on=1;next} on&&/^      - (name|uses): /{exit} on' "$f")
+      [ -n "$body" ] || { echo "::error::the KMS step is gone or renamed — fix this assertion with it"; exit 1; }
+      pre=$(printf '%s\n' "$body" | awk '/if \[ "\$MODE" = deploy \]; then/{exit} {print}' | grep -vE '^[[:space:]]*#')
+      for v in GHCR_TOKEN= PACKAGE_TOKEN= KUBECONFIG_B64= REGISTRY_USER REGISTRY_PASSWORD; do
+        ! printf '%s\n' "$pre" | grep -qF "$v" || { echo "::error::the KMS step reads $v outside its deploy mode — a job that runs repository code would hold it"; exit 1; }
+      done
+      printf '%s\n' "$body" | grep -F 'echo "HANZO_API_TOKEN=' | grep -qF '"$MODE" != deploy' || {
+        echo "::error::the IAM bearer is exported outside the deploy mode"; exit 1; }
+      ! grep -vE '^[[:space:]]*#' "$f" | grep -E 'HANZO_DEP_TOKEN=.*GITHUB_ENV' || {
+        echo "::error::the dependency identity is written to the job environment; it travels as a step output"; exit 1; }
+      ! grep -vE '^[[:space:]]*#' "$f" | grep -q 'HANZO_CI_SHIP' || {
+        echo "::error::a gating job ships — it runs repository test code and must hold no deploy credential"; exit 1; }
+      for s in 'Save the Go cache' 'Save the JS caches'; do
+        grep -F "      - name: $s" -A40 "$f" | grep -m1 '^        if: ' | grep -qF 'github.event.repository.default_branch' || {
+          echo "::error::'$s' spends a credential after the gate without requiring a push to the default branch"; exit 1; }
+      done
+      echo "OK: deploy credentials are scoped to the deploy mode; gating jobs ship nothing; post-gate credential spends are default-branch pushes"
+  - name: credscope
+    # The KMS step lifted out of build.yml and run once per job role against a
+    # stub KMS: only the publish job on a release event exports the publish
+    # credentials, and the dependency identity is never in a job environment.
+    run: bash bin/credscope_test.sh
   - name: pr-publishes-nothing
     # A pull request is a candidate: built, tested, attested, and published
     # nowhere. Every step that writes outside the runner (a registry login, the
@@ -370,7 +402,7 @@ test:
       p=$(at 'Provision parse toolchain (jq + PyYAML)')
       [ "$p" -lt "$k" ] || {
         echo "::error::Kind (per hanzo.yml) (line $k) runs before the yq it reads with (line $p) — with no yq the read falls back to \`image\` for every manifest, including the ones this step exists to refuse"; exit 1; }
-      for s in 'Fetch deploy credentials from KMS' \
+      for s in "Fetch credentials from KMS (scoped to the job's role)" \
                'Client — regenerate from the release document (per hanzo.yml)' \
                'Test (per hanzo.yml)' \
                'Delegate build to the runner (mode=delegate)' \

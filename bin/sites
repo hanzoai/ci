@@ -4,7 +4,6 @@
 #
 #   sites pairs        # slug=dir per line when this ref publishes, nothing when it does not
 #   sites build        # the command that builds them (site.build, or site-build for sites:)
-#   sites alone        # exit 0 when hanzo.yml ships nothing the publish job ships but sites
 #   sites smoke <slug> # the routes bin/smoke checks in that site's export, one per line
 #   sites agent        # `slug=host [flags]` per site that names agent: (bin/agent)
 #   sites sourcemaps   # `slug=base` per site that names sourcemaps: (bin/sourcemaps)
@@ -17,10 +16,6 @@
 # list's gate is the first entry's, so every brand of one product goes live
 # together. A pull request publishes nothing.
 #
-# A run that is `alone` ships nothing but its sites: no images, binaries,
-# client, pypi or bucket, so once its gating job has published them the publish
-# job has nothing left to do.
-#
 # `sourcemaps:` opts a site in to private sourcemaps: `true` when it is served at
 # its host's root, or the path it is served under (`/post`). A site that names it
 # is built with its release stamped in and has its maps uploaded to cloud and
@@ -30,15 +25,9 @@
 # lacks its slug or its dir, or a sourcemaps: base is not a path.
 set -euo pipefail
 cmd=${1:-}
-case "$cmd" in pairs|build|alone|smoke|agent|sourcemaps) ;; *) echo "usage: sites pairs|build|alone|smoke <slug>|agent|sourcemaps" >&2; exit 2 ;; esac
+case "$cmd" in pairs|build|smoke|agent|sourcemaps) ;; *) echo "usage: sites pairs|build|smoke <slug>|agent|sourcemaps" >&2; exit 2 ;; esac
 f=${HANZO_YML:-hanzo.yml}
 [ -f "$f" ] || exit 0
-if [ "$cmd" = alone ]; then
-  [ "$(yq -r '((.images // []) | length) + ((.binaries // []) | length) + ((.pypi // []) | length)' "$f")" = 0 ] \
-    && [ "$(yq -r '(.client != null) or (.bucket != null)' "$f")" = false ]
-  exit
-fi
-
 one=$(yq -r '.site | type' "$f" 2>/dev/null || echo '!!null')
 many=$(yq -r '.sites | type' "$f" 2>/dev/null || echo '!!null')
 [ "$one" = '!!map' ] || [ "$many" = '!!seq' ] || exit 0

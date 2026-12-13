@@ -2,6 +2,9 @@
 # kms — read one secret from Hanzo KMS. One implementation, every caller.
 #
 #   kms <NAME> [env]                 # prints the value, or exits non-zero
+#   kms --token                      # prints the IAM bearer itself, for the one
+#                                    # step that needs it and holds it in its own
+#                                    # process rather than in the job environment
 #
 # STDOUT CARRIES THE VALUE AND NOTHING ELSE, byte for byte: callers capture it
 # with $(...). Every message and workflow command goes to stderr.
@@ -102,6 +105,12 @@ if [ -z "$token" ]; then
     -d "{\"clientId\":\"$KMS_CLIENT_ID\",\"clientSecret\":\"$KMS_CLIENT_SECRET\"}" \
     | jq -r '.accessToken // empty' 2>/dev/null) || exit 1
   [ -n "$token" ] || { echo "::error::kms: login returned no accessToken at $endpoint/v1/kms/auth/login" >&2; exit 1; }
+fi
+
+if [ "$name" = --token ]; then
+  echo "::add-mask::$token" >&2
+  printf '%s' "$token"
+  exit 0
 fi
 
 value=$(ask "secret $name" "$endpoint/v1/kms/secrets/$name?env=$env" \

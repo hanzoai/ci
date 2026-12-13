@@ -17,6 +17,10 @@ check "no credential names the grant a GitHub caller gives" "grant the job \`per
 check "no credential names both variables" "KMS_CLIENT_ID and KMS_CLIENT_SECRET are unset" "$out"
 ran=$((ran+1)); [ "$rc" -eq 1 ] || { echo "FAIL no credential: rc=$rc want 1"; fails=$((fails+1)); }
 
+out=$(ACTIONS_ID_TOKEN_REQUEST_URL= HANZO_API_TOKEN=bearer-1 bash bin/kms --token 2>/dev/null); rc=$?
+check "--token prints the bearer and nothing else" "bearer-1" "$out"
+ran=$((ran+1)); [ "$out" = bearer-1 ] && [ "$rc" -eq 0 ] || { echo "FAIL --token: rc=$rc out=$out"; fails=$((fails+1)); }
+
 out=$(bash bin/kms 2>&1); rc=$?
 check "no name is a usage error" "usage: kms <NAME>" "$out"
 ran=$((ran+1)); [ "$rc" -eq 2 ] || { echo "FAIL usage: rc=$rc want 2"; fails=$((fails+1)); }

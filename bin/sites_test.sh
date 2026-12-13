@@ -36,15 +36,6 @@ run push v1 tag pairs; [ $? = 1 ] && grep -q 'BOTH site: and sites:' "$T/out" &&
 printf 'site:\n  slug: a\n' > "$T/hanzo.yml"
 run push v1 tag pairs; [ $? = 1 ] && grep -q 'both slug: .* and dir:' "$T/out" && ok "a site without its dir is refused" || no "a site without its dir is refused"
 
-printf 'site:\n  slug: a\n  dir: out\ntest: []\n' > "$T/hanzo.yml"
-run push main branch alone; [ $? = 0 ] && ok "a run of sites alone ships from its gating job" || no "a run of sites alone ships from its gating job"
-for more in 'images: [{name: a}]' 'binaries: [{name: a}]' 'pypi: [py]' 'client: {spec: {repo: a}}' 'bucket: b'; do
-  printf 'site:\n  slug: a\n  dir: out\n%s\n' "$more" > "$T/hanzo.yml"
-  run push main branch alone; [ $? = 1 ] && ok "a run that also ships ${more%%:*} is not alone" || no "a run that also ships ${more%%:*} is not alone"
-done
-printf 'images: []\nsites:\n  - {slug: a, dir: out}\n' > "$T/hanzo.yml"
-run push main branch alone; [ $? = 0 ] && ok "an empty images: list ships nothing" || no "an empty images: list ships nothing"
-
 printf 'site:\n  slug: a\n  dir: out\n  smoke: [/blog, /docs]\n' > "$T/hanzo.yml"
 run push main branch smoke; [ "$(tr '\n' ' ' < "$T/out")" = "/blog /docs " ] && ok "site.smoke names the routes to check" || no "site.smoke names the routes to check"
 printf 'sites:\n  - {slug: a, dir: out/a, smoke: [/x]}\n  - {slug: b, dir: out/b}\n' > "$T/hanzo.yml"

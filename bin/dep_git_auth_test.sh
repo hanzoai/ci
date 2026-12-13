@@ -64,4 +64,12 @@ grep -qF "[http \"https://github.com/hanzoai/\"]" "$cfg" && grep -qF "extraHeade
 grep -qx "GIT_CONFIG_GLOBAL=$cfg" "$tmp/dep.env" && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/dep.env" \
   && ok "GITHUB_ENV exports the config path and GIT_TERMINAL_PROMPT=0" || no "env: $(cat "$tmp/dep.env")"
 
+# 4. A job that runs repository code holds no GIT_TOKEN: the owner's read token is
+#    minted in this process (bin/apptoken) and lands in the config like any other.
+printf '#!/usr/bin/env bash\necho "minted-$1"\n' > "$tmp/apptoken"; chmod +x "$tmp/apptoken"
+run mint hidden.mod HANZO_DEP_READ_TOKEN=dep-ro-tok HANZO_API_TOKEN=publish-secret APPTOKEN_CMD="$tmp/apptoken"
+mint64=$(printf 'x-access-token:minted-hanzoai' | base64 | tr -d '\n')
+grep -qF "extraHeader = Authorization: Basic $mint64" "$tmp/mint.cfg" && ! grep -q 'publish-secret' "$tmp/mint.cfg" \
+  && ok "with no GIT_TOKEN the owner's read token is minted in-process" || no "mint: $(cat "$tmp/mint.cfg" "$tmp/mint.out")"
+
 exit "$fail"
