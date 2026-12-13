@@ -194,12 +194,16 @@ runs:
         HANZO_API: ${{ inputs.api }}
         HANZO_DEPLOY_TOKEN: ${{ steps.key.outputs.token }}
         SITE_JOBS: ${{ inputs.jobs }}
+        AGENT_SITES: ${{ inputs.sites }}
+        AGENT_SLUG: ${{ inputs.slug }}
+        AGENT_DIR: ${{ inputs.dir }}
+        SITE_COPY: ${{ inputs.copy }}
         SITE_COMMIT: ${{ github.sha }}
         SITE_BRANCH: ${{ github.ref_name }}
       run: |
         set -euo pipefail
-        pairs='${{ inputs.sites }}'
-        [ -n "${pairs//[[:space:]]/}" ] || pairs='${{ inputs.slug }}=${{ inputs.dir }}'
+        pairs=$AGENT_SITES
+        [ -n "${pairs//[[:space:]]/}" ] || pairs="$AGENT_SLUG=$AGENT_DIR"
         if [ "${pairs//[[:space:]]/}" = "=" ]; then
           echo "::error::nothing to publish: pass slug: and dir:, or sites: with one slug=dir per line."
           exit 1
@@ -222,7 +226,7 @@ runs:
           case "$pair" in *=*) ;; *) echo "::error::sites: entry '$pair' is not slug=dir"; exit 1 ;; esac
           slug="${pair%%=*}"
           rest="${pair#*=}"
-          if [ '${{ inputs.copy }}' = 'false' ]; then
+          if [ "$SITE_COPY" = 'false' ]; then
             bash "$RUNNER_TEMP/site-ci/bin/site" "$slug" "$rest" > "$RUNNER_TEMP/site-log-$((n + 1))" 2>&1 &
             pids+=($!); names+=("$slug")
           elif [ "$n" -eq 0 ]; then

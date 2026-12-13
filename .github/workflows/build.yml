@@ -367,6 +367,15 @@ jobs:
           esac
           [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "**stage: $stage** (\`$GITHUB_EVENT_NAME\`, \`${GITHUB_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Isolate tool configuration
+        # Host runners share one user, so a home-directory file one job writes is
+        # read by the next job on that host. Go's env file, git's global and
+        # system config and the XDG config directory are this job's own.
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/cfg"; mkdir -p "$d/xdg"; : > "$d/goenv"; : > "$d/gitconfig"
+          { echo "GOENV=$d/goenv"; echo "GIT_CONFIG_GLOBAL=$d/gitconfig"; echo "GIT_CONFIG_SYSTEM=/dev/null"; echo "XDG_CONFIG_HOME=$d/xdg"; } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           submodules: ${{ inputs.submodules }}
@@ -392,15 +401,6 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" || {
             echo "::error::tag $GITHUB_REF_NAME names ${GITHUB_SHA:0:7}, which is not on $DEFAULT_BRANCH; a release publishes only commits the default branch holds"; exit 1; }
           echo "tag $GITHUB_REF_NAME is on $DEFAULT_BRANCH"
-
-      - name: Isolate tool configuration
-        # Host runners share one user, so a home-directory file one job writes is
-        # read by the next job on that host. Go's env file, git's global and
-        # system config and the XDG config directory are this job's own.
-        run: |
-          set -euo pipefail
-          d="$RUNNER_TEMP/cfg"; mkdir -p "$d/xdg"; : > "$d/goenv"; : > "$d/gitconfig"
-          { echo "GOENV=$d/goenv"; echo "GIT_CONFIG_GLOBAL=$d/gitconfig"; echo "GIT_CONFIG_SYSTEM=/dev/null"; echo "XDG_CONFIG_HOME=$d/xdg"; } >> "$GITHUB_ENV"
 
       - name: Check out this reusable's own tools
         # A reusable workflow's `run:` steps execute in the CALLER's workspace, so
@@ -1536,7 +1536,7 @@ jobs:
         if: hashFiles('package.json', '**/package.json') != ''
         run: |
           set -euo pipefail
-          pm=$(node -p "require('./package.json').packageManager || ''" 2>/dev/null || echo '')
+          pm=$(jq -r '.packageManager // ""' package.json 2>/dev/null || echo '')
           case "$pm" in
             bun@*) echo "packageManager is ${pm} — corepack does not shim bun, skipping"; exit 0 ;;
           esac
@@ -2956,6 +2956,12 @@ jobs:
           yq -o=json -I=0 '.images' hanzo.yml | jq -c '.[]' | while read -r img; do
             name=$(echo "$img"|jq -r .name); ctx=$(echo "$img"|jq -r .context)
             df=$(echo "$img"|jq -r '.dockerfile // (.context+"/Dockerfile")'); repo=$(echo "$img"|jq -r .repo)
+            # The build context and Dockerfile are inside the checkout: a path that
+            # climbs out of it would send the runner's own files to the build.
+            for pth in "$ctx" "$df"; do
+              case "/$pth/" in /*/../*|/../*) echo "::error::image $name: '$pth' leaves the checkout"; exit 1 ;; esac
+              case "$pth" in /*) echo "::error::image $name: '$pth' is an absolute path"; exit 1 ;; esac
+            done
             # tag-suffix is OPTIONAL (most repos ship a single variant). When set
             # (e.g. "ce"/"ee") it qualifies every tag; when absent the tags are
             # clean (no trailing dash). Build + deploy must agree on this shape.
@@ -3089,7 +3095,7 @@ jobs:
             # Substitution is literal — no eval, no envsubst — so a value can
             # never reach a shell or read an environment variable this list does
             # not name: `$(id)`, backticks and $HOME all pass through untouched.
-            BUILD_ARGS=""
+            BARGS=()
             while IFS= read -r kv; do
               [ -n "$kv" ] || continue
               kv=${kv//'${VERSION}'/${ver:-$VER}}
@@ -3097,7 +3103,7 @@ jobs:
               kv=${kv//'${SHORT_SHA}'/$SHORT}
               kv=${kv//'${BRANCH}'/$GITHUB_REF_NAME}
               kv=${kv//'${BUILD_TIME}'/$BUILD_TIME}
-              BUILD_ARGS="$BUILD_ARGS --build-arg $kv"
+              BARGS+=(--build-arg "$kv")
             done \
               < <(echo "$img" | jq -r '(.args // {}) | to_entries[] | "\(.key)=\(.value)"')
             for bs in $(echo "$img" | jq -r '(.build_secrets // [])[]'); do
@@ -3106,7 +3112,7 @@ jobs:
               # with an unresolved build_secret, so reaching here empty means the
               # two steps disagree. Stop rather than bake a blank credential.
               [ -z "$v" ] && { echo "::error::build_secret $bs is unset at build time — refusing to bake an empty value"; exit 1; }
-              BUILD_ARGS="$BUILD_ARGS --build-arg $bs=$v"
+              BARGS+=(--build-arg "$bs=$v")
             done
             # PROVENANCE: which commit are these bytes. Passed BOTH ways on
             # purpose. The --label sets it from outside for any Dockerfile; the
@@ -3134,7 +3140,7 @@ jobs:
             if [ "$PR" = 1 ]; then
               cand="$repo:sha-$GITHUB_SHA${sfx:+-$sfx}"
               meta="$RUNNER_TEMP/candidate-$name.json"; oci="$RUNNER_TEMP/candidate-$name.oci.tar"
-              docker buildx build --builder "$CB" --platform "$plats" $BUILD_ARGS $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} \
+              docker buildx build --builder "$CB" --platform "$plats" ${BARGS[@]+"${BARGS[@]}"} $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} \
                 --sbom=true --provenance=mode=max --metadata-file "$meta" --output "type=oci,dest=$oci,name=$cand" -f "$df" "$ctx"
               dig=$(jq -r '."containerimage.digest" // empty' "$meta")
               [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::candidate $cand produced no digest"; exit 1; }
@@ -3143,7 +3149,7 @@ jobs:
               echo "::endgroup::"
               continue
             fi
-            docker buildx build --platform "$plats" $BUILD_ARGS $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} --push $TAGS -f "$df" "$ctx"
+            docker buildx build --platform "$plats" ${BARGS[@]+"${BARGS[@]}"} $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} --push $TAGS -f "$df" "$ctx"
             # The semver is the tag the fleet PINS, so prove it exists before the
             # run goes green — buildx can exit 0 while the manifest is not yet
             # resolvable, and a pin onto a phantom tag is an ImagePullBackOff.

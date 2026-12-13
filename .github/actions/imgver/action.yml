@@ -63,8 +63,10 @@ runs:
       shell: bash
       env:
         IMGVER_VERSION: ${{ inputs.version }}
+        IMGVER_REPO: ${{ inputs.repo }}
+        IMGVER_CONTEXT: ${{ inputs.context }}
       run: |
         set -euo pipefail
-        v=$("$RUNNER_TEMP/imgver-ci/bin/imgver" '${{ inputs.repo }}' '${{ inputs.context }}')
+        v=$("$RUNNER_TEMP/imgver-ci/bin/imgver" "$IMGVER_REPO" "$IMGVER_CONTEXT")
         echo "version=$v" >> "$GITHUB_OUTPUT"
         echo "$v"
