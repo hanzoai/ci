@@ -2966,7 +2966,7 @@ jobs:
             # climbs out of it would send the runner's own files to the build.
             for pth in "$ctx" "$df"; do
               case "/$pth/" in /*/../*|/../*) echo "::error::image $name: '$pth' leaves the checkout"; exit 1 ;; esac
-              case "$pth" in /*) echo "::error::image $name: '$pth' is an absolute path"; exit 1 ;; esac
+              case "$pth" in /*|-*) echo "::error::image $name: '$pth' is absolute or starts with a dash"; exit 1 ;; esac
             done
             # tag-suffix is OPTIONAL (most repos ship a single variant). When set
             # (e.g. "ce"/"ee") it qualifies every tag; when absent the tags are
