@@ -295,6 +295,10 @@ jobs:
       matrix:
         runner: [linux-amd64, linux-arm64]
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && format('ephemeral-{0}', matrix.runner) || matrix.runner }}
+    # Repository code runs here, so the job's token reads and nothing else: no
+    # package, release or OIDC write. The publish job keeps the caller's grant.
+    permissions:
+      contents: read
     env:
       # 'true' only when this run's code came from this repository. Every step
       # that reads a credential requires it, so an empty or unevaluated value
@@ -346,7 +350,7 @@ jobs:
           if [ "$HANZO_CI_PR" = true ]; then stage=candidate
           elif [ "$HANZO_CI_RELEASE" = true ]; then stage=release
           else stage=denied; fi
-          echo "stage=$stage event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
+          echo "stage=$stage job=${{ github.job }} event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
           case "$stage" in
             candidate) echo "::notice::candidate: this run builds and attests; it pushes no release tag, moves no pin, deploys nothing" ;;
             denied)    echo "::notice::release denied: vars.HANZO_CI_RELEASE is 'false'; this run publishes nothing" ;;
@@ -356,6 +360,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: ${{ inputs.submodules }}
+          # The checkout's token stays in .git/config only on a release event,
+          # in the publish job (the gating jobs hold a read-only token anyway);
+          # a pull request's code never finds a write token on disk.
+          persist-credentials: ${{ !startsWith(github.event_name, 'pull_request') }}
 
       - name: Check out this reusable's own tools
         # A reusable workflow's `run:` steps execute in the CALLER's workspace, so
@@ -855,6 +863,11 @@ jobs:
           # step and fails the whole build. Keep -u/-o pipefail; drop -e.
           set +e
           set -uo pipefail
+          # Response bodies carry secret values, so they live in this job's own
+          # temp directory, mode 0600, and are removed when the step ends.
+          umask 077
+          KMSBODY=$(mktemp "${RUNNER_TEMP:-/tmp}/kms.XXXXXX")
+          trap 'rm -f "$KMSBODY" "$KMSBODY.probe"' EXIT
           # Canonical luxfi/kms surface — /v1/kms (the Infisical /api/* surface was
           # removed when KMS migrated to luxfi/kms, MPC-rooted). Auth = an IAM
           # client_credentials JWT minted by the per-org `<org>-kms` application;
@@ -903,8 +916,8 @@ jobs:
           PATHQ="$(yq -r '.kms.path // "/deploy"' hanzo.yml | sed 's#^/##; s#/$##' 2>/dev/null || echo deploy)"
           # org, path and environment become URL segments, so each is a plain
           # name: letters, digits, dot, dash, underscore, and slash inside a path.
-          case "$ORG" in *[!A-Za-z0-9._-]*) echo "::error::kms.org '$ORG' is not a plain name"; exit 1 ;; esac
-          case "$ENV" in ''|*[!A-Za-z0-9._-]*) echo "::error::kms.environment '$ENV' is not a plain name"; exit 1 ;; esac
+          case "$ORG" in *[!A-Za-z0-9._-]*|*..*) echo "::error::kms.org '$ORG' is not a plain name"; exit 1 ;; esac
+          case "$ENV" in ''|*[!A-Za-z0-9._-]*|*..*) echo "::error::kms.environment '$ENV' is not a plain name"; exit 1 ;; esac
           case "$PATHQ" in ''|*[!A-Za-z0-9._/-]*|*..*|*//*) echo "::error::kms.path '$PATHQ' is not a plain path"; exit 1 ;; esac
           # Where this org's deploy credentials live, for the site step's token.
           { echo "path=$PATHQ"; echo "env=$ENV"; } >> "$GITHUB_OUTPUT"
@@ -979,13 +992,13 @@ jobs:
             local code=""
             for wait in 0 5 15 45; do
               [ "$wait" = 0 ] || sleep "$wait"
-              code="$(curl -s -o /tmp/kms.body -w '%{http_code}' --max-time 30 "$url" "$@")" || code=000
+              code="$(curl -s -o "$KMSBODY" -w '%{http_code}' --max-time 30 "$url" "$@")" || code=000
               case "$code" in 000|429|5*) continue ;; *) break ;; esac
             done
             case "$code" in
-              200) cat /tmp/kms.body ;;
-              000|429|5*) echo "::warning::KMS did not answer $url — HTTP $code over four tries: $(head -c 200 /tmp/kms.body). An outage, not a missing secret." >&2 ;;
-              *) echo "::warning::KMS answered $code for $url: $(head -c 200 /tmp/kms.body)" >&2 ;;
+              200) cat "$KMSBODY" ;;
+              000|429|5*) echo "::warning::KMS did not answer $url — HTTP $code over four tries: $(head -c 200 "$KMSBODY"). An outage, not a missing secret." >&2 ;;
+              *) echo "::warning::KMS answered $code for $url: $(head -c 200 "$KMSBODY")" >&2 ;;
             esac
           }
           # THE RUN IS THE CREDENTIAL. On GitHub the job asks for its own Actions ID
@@ -1213,13 +1226,13 @@ jobs:
             # and it fails CLOSED: a dead key is a broken artifact, not a warning.
             case "$v" in
               pk-*)
-                code=$(curl -s -o /tmp/ingest_probe.json -w '%{http_code}' --max-time 20 \
+                code=$(curl -s -o "$KMSBODY.probe" -w '%{http_code}' --max-time 20 \
                   -X POST "https://api.hanzo.ai/v1/event?ingest_key=$v" \
                   -H 'content-type: application/json' -d '{"batch":[]}' || echo 000)
                 case "$code" in
                   200) echo "build_secret $bs resolves at the ingest door (200)" ;;
                   000) echo "::warning::could not reach the ingest door to check $bs; proceeding (network, not the key)" ;;
-                  *)   echo "::error::build_secret $bs does not resolve: the door answered $code $(cat /tmp/ingest_probe.json 2>/dev/null). Baking it ships an image that drops every event. Rotate the KMS value, then rebuild."; exit 1 ;;
+                  *)   echo "::error::build_secret $bs does not resolve: the door answered $code $(cat "$KMSBODY.probe" 2>/dev/null). Baking it ships an image that drops every event. Rotate the KMS value, then rebuild."; exit 1 ;;
                 esac
                 ;;
             esac
@@ -3367,7 +3380,8 @@ jobs:
         # release, and a host reads url+sum from ONE place.
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
-          GH_AUTOMATIC: ${{ secrets.GITHUB_TOKEN }}
+          # A pull request's candidate build holds no write token.
+          GH_AUTOMATIC: ${{ !startsWith(github.event_name, 'pull_request') && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "$(yq -r '.binaries // [] | length' hanzo.yml 2>/dev/null || echo 0)" = "0" ]; then
@@ -3945,6 +3959,10 @@ jobs:
     # A class the platform does not have runs on an ordinary runner rather than
     # queueing for one that never comes.
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || ((inputs.class == 'heavy' || inputs.class == 'xl') && format('{0}-linux-amd64', inputs.class) || 'linux-amd64') }}
+    # Repository code runs here, so the job's token reads and nothing else: no
+    # package, release or OIDC write. The publish job keeps the caller's grant.
+    permissions:
+      contents: read
     env:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: test
@@ -3969,6 +3987,10 @@ jobs:
       group: hanzoai-ci-advisory-${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.gates || 'all' }}-${{ inputs.scope || 'all' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch) }}
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || fromJson(inputs.advisory-runners) }}
+    # Repository code runs here, so the job's token reads and nothing else: no
+    # package, release or OIDC write. The publish job keeps the caller's grant.
+    permissions:
+      contents: read
     env:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: test
@@ -4054,6 +4076,10 @@ jobs:
     needs: [cicd]
     if: always() && needs.cicd.outputs.released != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || 'linux-amd64' }}
+    # Repository code runs here, so the job's token reads and nothing else: no
+    # package, release or OIDC write. The publish job keeps the caller's grant.
+    permissions:
+      contents: read
     env:
       COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
       HANZO_CI_ROLE: verify

@@ -240,6 +240,16 @@ test:
           echo "::error::'$s' spends a credential after the gate without requiring a push to the default branch"; exit 1; }
       done
       echo "OK: deploy credentials are scoped to the deploy mode; gating jobs ship nothing; post-gate credential spends are default-branch pushes"
+  - name: gate-env-holds-no-deploy-credential
+    # This gate runs in the test process of the job that runs repository code, so
+    # what it sees is what repository code sees. None of the publish or
+    # dependency credential names may be in that environment, on a pull request
+    # or any other event. Names only are printed.
+    run: |
+      set -e
+      held=$(env | cut -d= -f1 | grep -xE 'GHCR_TOKEN|PACKAGE_TOKEN|HANZO_API_TOKEN|HANZO_DEP_TOKEN|HANZO_DEPLOY_TOKEN|GIT_TOKEN|GIT_PUSH_TOKEN|REGISTRY_USER|REGISTRY_PASSWORD|KUBECONFIG|KMS_CLIENT_ID|KMS_CLIENT_SECRET' || true)
+      [ -z "$held" ] || { echo "::error::the gate environment holds: $(echo $held)"; exit 1; }
+      echo "OK: the gate environment holds none of the publish or dependency credential names ($(env | wc -l | tr -d ' ') variables)"
   - name: credscope
     # The KMS step lifted out of build.yml and run once per job role against a
     # stub KMS: only the publish job on a release event exports the publish
