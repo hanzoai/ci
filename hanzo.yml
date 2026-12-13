@@ -131,6 +131,17 @@ test:
       miss=$(comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))
       [ -z "$miss" ] || { echo "::error::build.yml uses actions runner/Dockerfile does not preseed: $miss"; exit 1; }
       echo "OK: the runner image preseeds all $(printf '%s\n' "$want" | grep -c .) actions build.yml's steps name"
+  - name: runner-toolchain
+    # Ephemeral visor runners execute host steps with no setuid/daemon, so the
+    # Rust toolchain (rustup + cargo on PATH for runner) and native spa binary
+    # must stay baked into runner/Dockerfile.
+    run: |
+      set -e
+      df=runner/Dockerfile
+      grep -q 'sh.rustup.rs' "$df" || { echo "::error::$df must install rustup/cargo for Rust jobs"; exit 1; }
+      grep -q 'PATH=/home/runner/.cargo/bin:\$PATH' "$df" || { echo "::error::$df must put /home/runner/.cargo/bin on PATH"; exit 1; }
+      grep -q 'COPY --from=spa /out/spa /usr/local/bin/spa' "$df" || { echo "::error::$df must install native /usr/local/bin/spa"; exit 1; }
+      echo "OK: runner/Dockerfile bakes rustup/cargo on PATH and /usr/local/bin/spa"
   - name: publish-waits
     # Superseded PR and non-tag branch runs cancel in-flight work to protect
     # runner capacity; the default branch and tags NEVER cancel (a cancelled publish can leave a partial release).
