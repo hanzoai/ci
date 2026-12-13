@@ -43,9 +43,12 @@ scrub=$(mktemp -d); trap 'rm -rf "$scrub"' EXIT
 origin=${HANZO_GIT_ORIGIN:-https://github.com}
 forge=${HANZO_FORGE_ORIGIN:-https://git.hanzo.ai}
 anon() {
-  env -i PATH="$(dirname "$GIT"):/usr/bin:/bin" HOME="$scrub" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false \
-    "$GIT" -c credential.helper= ls-remote --exit-code "$1" "$2" >/dev/null 2>&1
+  # From the scrub directory, so no repository's own config applies; the ref must
+  # match exactly, not as a pattern.
+  case "$2" in *[\*\?\[\\]*|*..*) return 1 ;; esac
+  ( cd "$scrub" && env -i PATH="$(dirname "$GIT"):/usr/bin:/bin" HOME="$scrub" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false GIT_CEILING_DIRECTORIES=/ \
+    "$GIT" -c credential.helper= ls-remote "$1" "$2" 2>/dev/null ) | awk -v r="$2" '$2==r{f=1} END{exit !f}'
 }
 
 priv=""; rc=0
