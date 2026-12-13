@@ -75,12 +75,15 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Refuse anything but a semver tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           for tool in curl jq git go base64; do command -v "$tool" >/dev/null || { echo "::error::$tool is not on this runner"; exit 1; }; done
-          [ "${{ github.ref_type }}" = tag ] || { echo "::error::a plugin is released by a tag"; exit 1; }
-          printf %s "${{ github.ref_name }}" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
-            || { echo "::error::${{ github.ref_name }} is not a vX.Y.Z tag; plugins.lock pins nothing else"; exit 1; }
+          [ "$REF_TYPE" = tag ] || { echo "::error::a plugin is released by a tag"; exit 1; }
+          printf %s "$REF_NAME" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+            || { echo "::error::$REF_NAME is not a vX.Y.Z tag; plugins.lock pins nothing else"; exit 1; }
 
       - name: Build and publish in the cluster
         id: publish
@@ -92,8 +95,8 @@ jobs:
           MAIN: ${{ inputs.main }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
-          SHA="${{ github.sha }}"
+          TAG="$GITHUB_REF_NAME"
+          SHA="$GITHUB_SHA"
           NAME="${NAME_IN:-${GITHUB_REPOSITORY##*/}}"
           REPO="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git"
           TMP="${RUNNER_TEMP:-/tmp}"
@@ -166,7 +169,7 @@ jobs:
           INDEX: ${{ steps.publish.outputs.index }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
+          TAG="$GITHUB_REF_NAME"
           W="${RUNNER_TEMP:-/tmp}/host"
           rm -rf "$W"
           # The credential rides in git's environment, never in the URL or an

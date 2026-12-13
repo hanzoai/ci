@@ -84,7 +84,11 @@ scope=$(printf '%s' "${GOCACHE_SCOPE:-}" | sha256sum | cut -c1-16)
 # ends it with the job.
 launch=(nohup)
 command -v setsid >/dev/null 2>&1 && launch=(setsid nohup)
-"${launch[@]}" "$state/gocache" serve -dir "$state/dir" -sock "$state/sock" -ready "$state/ready" \
+# The daemon outlives this step and runs beside the test code, which can read
+# a sibling process's environment. It needs the bearer it was minted and never
+# the org's client, so the client leaves its environment.
+env -u KMS_CLIENT_ID -u KMS_CLIENT_SECRET -u KMS_CLIENT_SECRET_FILE \
+  "${launch[@]}" "$state/gocache" serve -dir "$state/dir" -sock "$state/sock" -ready "$state/ready" \
   -prefix "$prefix" -scope "$scope" -mods "$mods" $write >> "$state/log" 2>&1 < /dev/null &
 
 # serve writes ready once the store's index is read (it gives up on that after two

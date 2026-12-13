@@ -313,7 +313,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
       # corepack fetches the pnpm/yarn TARBALL ITSELF from registry.npmjs.org,
       # and it does not read .npmrc to do it — so 317 repos that pin
@@ -373,7 +373,7 @@ jobs:
           # The checkout's token stays in .git/config only on a release event,
           # in the publish job (the gating jobs hold a read-only token anyway);
           # a pull request's code never finds a write token on disk.
-          persist-credentials: ${{ !startsWith(github.event_name, 'pull_request') }}
+          persist-credentials: ${{ (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
 
       - name: Release ancestry (a tag publishes only commits the default branch holds)
         if: github.job == 'cicd' && !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) && github.ref_type == 'tag'
@@ -392,6 +392,15 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" || {
             echo "::error::tag $GITHUB_REF_NAME names ${GITHUB_SHA:0:7}, which is not on $DEFAULT_BRANCH; a release publishes only commits the default branch holds"; exit 1; }
           echo "tag $GITHUB_REF_NAME is on $DEFAULT_BRANCH"
+
+      - name: Isolate tool configuration
+        # Host runners share one user, so a home-directory file one job writes is
+        # read by the next job on that host. Go's env file, git's global and
+        # system config and the XDG config directory are this job's own.
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/cfg"; mkdir -p "$d/xdg"; : > "$d/goenv"; : > "$d/gitconfig"
+          { echo "GOENV=$d/goenv"; echo "GIT_CONFIG_GLOBAL=$d/gitconfig"; echo "GIT_CONFIG_SYSTEM=/dev/null"; echo "XDG_CONFIG_HOME=$d/xdg"; } >> "$GITHUB_ENV"
 
       - name: Check out this reusable's own tools
         # A reusable workflow's `run:` steps execute in the CALLER's workspace, so
@@ -729,7 +738,7 @@ jobs:
           set -e
           # Sudo-free FIRST (bare runner nodes often lack passwordless sudo / apt
           # network — `sudo apt-get` then dies with no captured logs). Install jq
-          # as a static binary and PyYAML via pip --user into ~/.local/bin; fall
+          # as a static binary into the job's own tools directory; fall
           # back to apt only if those are unavailable. Works on bare AND baked nodes.
           export PATH="${RUNNER_TEMP}/tools:$PATH"
           mkdir -p "${RUNNER_TEMP}/tools"
@@ -1302,7 +1311,7 @@ jobs:
         # writes them to a file scoped to git; GIT_TOKEN is not in its environment.
         # bin/apptoken authenticates itself (the run's ID token, else the org's
         # KMS client), so this step needs no bearer from the step above.
-        if: github.job == 'cicd' && !startsWith(github.event_name, 'pull_request') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
+        if: github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
@@ -1564,7 +1573,7 @@ jobs:
         shell: bash
         run: |
           command -v uv >/dev/null 2>&1 || {
-            curl -fsSL https://astral.sh/uv/install.sh | sh
+            curl -fsSL https://astral.sh/uv/install.sh | UV_INSTALL_DIR="${RUNNER_TEMP}/tools" UV_NO_MODIFY_PATH=1 sh
             echo "${RUNNER_TEMP}/tools" >> "$GITHUB_PATH"
           }
 
@@ -1715,7 +1724,7 @@ jobs:
         # without a JDK. Guarded on the lane, not on a file: a repo with a
         # `client:` block needs it in every language, and a repo without one
         # never pays for it.
-        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request'))) && (hashFiles('hanzo.yml') != '')
+        if: (github.job == 'candidate' || (github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)))) && (hashFiles('hanzo.yml') != '')
         run: |
           set -euo pipefail
           yq -e '.client' hanzo.yml >/dev/null 2>&1 || { echo "no client: lane — skipping JDK"; exit 0; }
@@ -1769,7 +1778,7 @@ jobs:
         # whatever hanzoai/openapi's main happened to be rather than from the
         # document this tree names. A gate whose input moves is a gate two runs
         # of one commit can disagree about.
-        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request'))) && (hashFiles('hanzo.yml') != '')
+        if: (github.job == 'candidate' || (github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)))) && (hashFiles('hanzo.yml') != '')
         id: client
         env:
           # No credential: the document comes from api.hanzo.ai and the driver from
@@ -1962,7 +1971,7 @@ jobs:
           # dependency resolution, needs no root, and is already how every python
           # gate in this fleet runs. Guarded: a no-op where the image bakes it in.
           command -v uv >/dev/null 2>&1 || {
-            curl -fsSL https://astral.sh/uv/install.sh | sh
+            curl -fsSL https://astral.sh/uv/install.sh | UV_INSTALL_DIR="${RUNNER_TEMP}/tools" UV_NO_MODIFY_PATH=1 sh
             export PATH="${RUNNER_TEMP}/tools:$PATH"
             echo "${RUNNER_TEMP}/tools" >> "$GITHUB_PATH"
           }
@@ -2111,7 +2120,7 @@ jobs:
         # condition is a hashFiles('**/…'), because each of those walks the whole
         # workspace and a restored tree is walked with it. bin/jscache says what
         # it found; a miss or an outage compiles from nothing as before.
-        if: hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && (startsWith(github.job, 'test') || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')))
+        if: hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && (startsWith(github.job, 'test') || (github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch))))
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -2900,7 +2909,7 @@ jobs:
         #
         # Nothing here needs the toolchains above it and Deploy still follows it,
         # so the ordering costs nothing and a red gate produces no image at all.
-        if: github.job == 'cicd' && (inputs.mode != 'delegate' || startsWith(github.event_name, 'pull_request'))
+        if: github.job == 'cicd' && (inputs.mode != 'delegate' || !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)))
         run: |
           set -euo pipefail
           # Test-only callers (hanzo.yml without `images:` — e.g. a repo whose
@@ -3398,7 +3407,7 @@ jobs:
           fi
 
       - name: Build & publish binaries (per hanzo.yml)
-        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')))
+        if: (github.job == 'candidate' || (github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch))))
         # The plugin lane. `images:` ships an OCI image a CLUSTER runs;
         # `binaries:` ships an EXECUTABLE a RUNNING HOST installs — a zip plugin
         # (`zip.Load(zip.Plugin{URL, Sum})`), which fetches the artifact,
@@ -3427,7 +3436,7 @@ jobs:
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
           # A pull request's candidate build holds no write token.
-          GH_AUTOMATIC: ${{ !startsWith(github.event_name, 'pull_request') && secrets.GITHUB_TOKEN || '' }}
+          GH_AUTOMATIC: ${{ (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) && secrets.GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
           if [ "$(yq -r '.binaries // [] | length' hanzo.yml 2>/dev/null || echo 0)" = "0" ]; then
@@ -3970,7 +3979,7 @@ jobs:
         # default branch. Repository code can alter the environment of every step
         # after it, so a credential spent after the gate is spent only where the
         # code is merged: never on a pull request, never on a tag.
-        if: (success() || failure()) && hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && ((github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')) || (startsWith(github.job, 'test') && github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch))
+        if: (success() || failure()) && hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && ((github.job == 'cicd' && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch))) || (startsWith(github.job, 'test') && github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch))
         env:
           HANZO_API_TOKEN: ${{ steps.kms.outputs.cache || env.HANZO_API_TOKEN }}
         run: '"$CI_HOME/bin/jscache" save'
@@ -4017,7 +4026,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
     steps: *steps
 
@@ -4045,7 +4054,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
     steps: *steps
 
@@ -4105,7 +4114,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
       HANZO_CI_TESTED: ${{ needs.test.result == 'success' && 'success' || needs.test-amd64.result }}
       HANZO_CI_GATED: ${{ inputs.test-runners }}
@@ -4117,7 +4126,7 @@ jobs:
   # holds a read-only token and no credential, and `cicd` on a pull request builds
   # the candidate image only. A fork never reaches it.
   candidate:
-    if: startsWith(github.event_name, 'pull_request') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && inputs.gates == ''
+    if: inputs.gates == '' && !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || fromJson(inputs.runner) }}
     permissions:
       contents: read
@@ -4130,7 +4139,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
     steps: *steps
 
@@ -4156,7 +4165,7 @@ jobs:
       # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
       # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
       # Empty or unevaluated reads as not authorized.
-      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_PR: ${{ !(!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch) }}
       HANZO_CI_RELEASED: ${{ needs.cicd.outputs.released }}
     steps: *steps

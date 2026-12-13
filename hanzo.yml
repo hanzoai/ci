@@ -259,8 +259,10 @@ test:
       # No script body interpolates a step output or an attacker-chosen name
       # (module path, branch, head ref, event payload): `${{ }}` is pasted into
       # the script text before the shell reads it, so it travels in env instead.
-      bad=$(yq -r '.jobs[].steps[]? | select(.run != null) | .name + "\t" + .run' "$f" | grep -E '\$\{\{ *(steps\.|github\.(ref_name|head_ref|event\.|actor))' | cut -f1 | sort -u)
-      [ -z "$bad" ] || { echo "::error::these scripts interpolate \${{ }} values repository code can choose; pass them through env:"; echo "$bad"; exit 1; }
+      # An allow-list: only values the runner fixes (not chosen by a ref, a name
+      # or an event payload) may appear inside a script body, in any workflow.
+      bad=$(for w in .github/workflows/*.yml; do yq -r '.jobs[].steps[]? | select(.run != null) | .name + "\t" + .run' "$w" | grep -E '\$\{\{' | grep -vE '\$\{\{ *(github\.(sha|repository|ref_type|job|server_url|run_id)) *\}\}' | cut -f1; done | sort -u)
+      [ -z "$bad" ] || { echo "::error::these scripts interpolate \${{ }} values other than the runner-fixed allow-list; pass them through env:"; echo "$bad"; exit 1; }
       # The pull request's repository-code lanes are not in the publish job.
       for s in 'Client — regenerate from the release document (per hanzo.yml)' 'Build & publish binaries (per hanzo.yml)'; do
         grep -F "      - name: $s" -A60 "$f" | grep -m1 '^        if: ' | grep -qF "github.job == 'candidate'" || {
