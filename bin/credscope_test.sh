@@ -36,13 +36,13 @@ printf 'images: []\nkms:\n  path: /deploy\n  environment: prod\n' > "$T/repo/han
 run() { # run <role> <release> -> sets GENV, GOUT
   : > "$T/env"; : > "$T/out"
   ( cd "$T/repo" && PATH="$T/bin:$PATH" GITHUB_ENV="$T/env" GITHUB_OUTPUT="$T/out" RUNNER_TEMP="$T" \
-      HANZO_CI_ROLE=$1 HANZO_CI_RELEASE=$2 KMS_CLIENT_ID=id KMS_CLIENT_SECRET=sec KMS_ENDPOINT=https://kms.test \
+      KMS_JOB=$1 KMS_RELEASE=$2 KMS_CLIENT_ID=id KMS_CLIENT_SECRET=sec KMS_ENDPOINT=https://kms.test \
       OWNER=hanzoai EVENT=push ACTIONS_ID_TOKEN_REQUEST_URL= bash "$T/step.sh" > "$T/log" 2>&1 )
   GENV=$(cut -d= -f1 "$T/env" | sort | tr '\n' ' '); GOUT=$(cut -d= -f1 "$T/out" | sort | tr '\n' ' ')
 }
 has() { case " $1" in *" $2 "*) return 0 ;; esac; return 1; }
 
-run publish true
+run cicd true
 for v in HANZO_API_TOKEN GHCR_TOKEN PACKAGE_TOKEN REGISTRY_USER REGISTRY_PASSWORD; do
   has "$GENV" "$v" && ok "release publish job exports $v" || no "release publish job exports $v"
 done
@@ -50,7 +50,7 @@ has "$GENV" HANZO_DEP_TOKEN && no "the dependency identity is never in the job e
 has "$GOUT" dep && ok "the dependency identity is a step output" || no "the dependency identity is a step output"
 grep -q 'mode=deploy' "$T/out" && ok "release publish job runs in deploy mode" || no "release publish job runs in deploy mode"
 
-for case in "publish false" "test false" "test true"; do
+for case in "cicd false" "test false" "test true"; do
   set -- $case; run "$1" "$2"
   [ -z "$GENV" ] && ok "$1 job, release=$2: nothing enters the job environment" || no "$1 job, release=$2 exports: $GENV"
   has "$GOUT" dep && ok "$1 job, release=$2: the dependency identity is a step output" || no "$1 job, release=$2: dependency output missing"

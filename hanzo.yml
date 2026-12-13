@@ -183,7 +183,7 @@ test:
       f=.github/workflows/build.yml
       def=$(grep -m1 '^      HANZO_CI_TRUSTED: ' "$f") || {
         echo "::error::no job defines HANZO_CI_TRUSTED — the predicate has no definition"; exit 1; }
-      [ "$(grep '^      HANZO_CI_TRUSTED: ' "$f" | sort -u | wc -l)" = 1 ] || {
+      [ "$(grep '^      HANZO_CI_TRUSTED: ' "$f" | sort -u | wc -l | tr -d ' ')" = 1 ] || {
         echo "::error::HANZO_CI_TRUSTED is spelled more than one way — every job must carry the same predicate"; exit 1; }
       ! grep -nE '^ +[A-Za-z_-]+: [&*][A-Za-z]' "$f" | grep -v '^[0-9]*:    steps: [&*]steps$' || {
         echo "::error::a YAML anchor or alias outside \`steps\` — Hanzo Git keeps env, if, runs-on and the rest as raw nodes per job, where an alias has no anchor"; exit 1; }
@@ -203,14 +203,14 @@ test:
           echo "::error::job $j does not skip a fork — it runs on caller-chosen labels or holds the publish credentials"; exit 1; }
       done
       bad=$(awk '
-        function done_() { if (name != "" && sec && cond !~ /env\.HANZO_CI_TRUSTED == .true./ && cond !~ /^env\.HANZO_CI_ROLE == .publish./) print name }
+        function done_() { if (name != "" && sec && cond !~ /github\.event\.pull_request\.head\.repo\.full_name != github\.repository/ && cond !~ /github\.job == .(cicd|verify)./) print name }
         /^      - (name|uses): / { done_(); name=$0; sub(/^      - (name|uses): /, "", name); cond=""; sec=0; next }
         /^  [a-z][a-z0-9-]*:$/   { done_(); name="" }
         /^        if: /          { cond=$0; sub(/^        if: /, "", cond) }
         !/^[[:space:]]*#/ && /secrets\./ { sec=1 }
         END { done_() }' "$f")
       [ -z "$bad" ] || { echo "::error::these steps read a secret with no HANZO_CI_TRUSTED guard and outside the publish role:"; echo "$bad"; exit 1; }
-      grep '^      - name: Delegate build to the runner (mode=delegate)$' -A80 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_TRUSTED == 'true'" || {
+      grep '^      - name: Delegate build to the runner (mode=delegate)$' -A80 "$f" | grep -m1 '^        if: ' | grep -qF "head.repo.full_name != github.repository" || {
         echo "::error::the delegate step does not require HANZO_CI_TRUSTED — a fork could reach the build door"; exit 1; }
       echo "OK: $n job(s) route a fork to an ephemeral runner, every secret is guarded, publish and advisory skip it"
   - name: credentials-scoped
@@ -239,7 +239,30 @@ test:
         grep -F "      - name: $s" -A40 "$f" | grep -m1 '^        if: ' | grep -qF 'github.event.repository.default_branch' || {
           echo "::error::'$s' spends a credential after the gate without requiring a push to the default branch"; exit 1; }
       done
-      echo "OK: deploy credentials are scoped to the deploy mode; gating jobs ship nothing; post-gate credential spends are default-branch pushes"
+      # No step's condition reads the job environment: repository code can write
+      # it (GITHUB_ENV), so a condition on it is a condition repository code sets.
+      bad=$(awk '
+        /^      - (name|uses): /{ name=$0; sub(/^      - (name|uses): /,"",name); inif=0 }
+        /^        if: /{ inif=1; txt=$0; if (txt ~ /env\./) print name; next }
+        inif && /^          / && !/^        [a-z]/ { if ($0 ~ /env\./) print name; next }
+        /^        [a-z]/{ inif=0 }' "$f" | sort -u)
+      [ -z "$bad" ] || { echo "::error::these steps condition on env.*, which repository code can rewrite; use github.job, github.event_name, github.ref or vars:"; echo "$bad"; exit 1; }
+      # Every step that takes the org's KMS client names its job.
+      bad=$(awk '
+        function done_() { if (name != "" && sec && cond !~ /github\.job/) print name }
+        /^      - (name|uses): /{ done_(); name=$0; sub(/^      - (name|uses): /,"",name); cond=""; sec=0; next }
+        /^  [a-z][a-z0-9-]*:$/{ done_(); name="" }
+        /^        if: /{ cond=$0 }
+        !/^[[:space:]]*#/ && /secrets\.KMS_CLIENT/{ sec=1 }
+        END{ done_() }' "$f")
+      [ -z "$bad" ] || { echo "::error::these steps take the KMS client without naming their job in the condition:"; echo "$bad"; exit 1; }
+      # The pull request's repository-code lanes are not in the publish job.
+      for s in 'Client — regenerate from the release document (per hanzo.yml)' 'Build & publish binaries (per hanzo.yml)'; do
+        grep -F "      - name: $s" -A60 "$f" | grep -m1 '^        if: ' | grep -qF "github.job == 'candidate'" || {
+          echo "::error::'$s' does not run in the credential-less candidate job"; exit 1; }
+      done
+      awk '/^  candidate:/{on=1;next} on&&/^  [a-z]/{exit} on' "$f" | grep -q 'contents: read' || { echo "::error::the candidate job holds more than contents: read"; exit 1; }
+      echo "OK: deploy credentials are scoped to the deploy mode; no condition reads env.*; gating jobs ship nothing; PR code lanes run credential-less; post-gate credential spends are default-branch pushes"
   - name: gate-env-holds-no-deploy-credential
     # This gate runs in the test process of the job that runs repository code, so
     # what it sees is what repository code sees. None of the publish or
@@ -250,6 +273,10 @@ test:
       held=$(env | cut -d= -f1 | grep -xE 'GHCR_TOKEN|PACKAGE_TOKEN|HANZO_API_TOKEN|HANZO_DEP_TOKEN|HANZO_DEPLOY_TOKEN|GIT_TOKEN|GIT_PUSH_TOKEN|REGISTRY_USER|REGISTRY_PASSWORD|KUBECONFIG|KMS_CLIENT_ID|KMS_CLIENT_SECRET' || true)
       [ -z "$held" ] || { echo "::error::the gate environment holds: $(echo $held)"; exit 1; }
       echo "OK: the gate environment holds none of the publish or dependency credential names ($(env | wc -l | tr -d ' ') variables)"
+  - name: ancestry
+    # The release-ancestry step lifted out of build.yml and run against real git:
+    # a v* tag publishes only a commit the default branch holds.
+    run: bash bin/ancestry_test.sh
   - name: credscope
     # The KMS step lifted out of build.yml and run once per job role against a
     # stub KMS: only the publish job on a release event exports the publish
@@ -270,7 +297,7 @@ test:
                'Client — commit the projection and cut the patch' \
                'Publish to PyPI (per hanzo.yml)' \
                'Publish site (per hanzo.yml)'; do
-        grep -F "      - name: $s" -A200 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_RELEASE == 'true'" || {
+        grep -F "      - name: $s" -A200 "$f" | grep -m1 '^        if: ' | grep -qF "!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false'" || {
           echo "::error::step '$s' does not require HANZO_CI_RELEASE — a pull request could publish through it"; exit 1; }
       done
       [ "$(grep -c '^      HANZO_CI_RELEASE: ' "$f")" = "$(grep -c '^      HANZO_CI_TRUSTED: ' "$f")" ] || {
@@ -353,9 +380,9 @@ test:
         echo "::error::Test verdict carries \`if: $(cond "$v")\` — the one step that adjudicates the gate must name no input, or an input can switch off the thing that notices"; exit 1; }
       # The gate and its opt-out run in the test job (one leg per architecture);
       # the role is set per job in the file, never by a caller.
-      [ "$(cond "$t")" = "env.HANZO_CI_ROLE == 'test' && (inputs.tests != 'false')" ] || {
+      [ "$(cond "$t")" = "startsWith(github.job, 'test') && (inputs.tests != 'false')" ] || {
         echo "::error::the test gate is guarded by \`$(cond "$t")\` — it must be \`inputs.tests != 'false'\` in the test job, so every value except the explicit opt-out RUNS it"; exit 1; }
-      [ "$(cond "$o")" = "env.HANZO_CI_ROLE == 'test' && (inputs.tests == 'false')" ] || {
+      [ "$(cond "$o")" = "startsWith(github.job, 'test') && (inputs.tests == 'false')" ] || {
         echo "::error::the opt-out is guarded by \`$(cond "$o")\` — it must be the exact complement of the gate, so one of the two always writes a receipt"; exit 1; }
       # Publishing is its own job, and it may exist only behind the gating test
       # jobs: a verdict before the build steps adjudicates nothing if the build

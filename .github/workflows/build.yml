@@ -346,7 +346,17 @@ jobs:
       # candidate); release-authorization is this step; publish, deploy and live
       # acceptance run only when it says `release`. See README "Stages".
       - name: Release authorization
+        env:
+          # Read from the workflow's own contexts, which repository code cannot
+          # rewrite.
+          JOB: ${{ github.job }}
         run: |
+          # Every credential decision below is made on the job's identity, so an
+          # id this file does not know is refused rather than treated as a role.
+          case "$JOB" in
+            test|test-amd64|test-advisory|candidate|cicd|verify) ;;
+            *) echo "::error::job '$JOB' is not one of the jobs this workflow defines; refusing to run it with credentials in scope"; exit 1 ;;
+          esac
           if [ "$HANZO_CI_PR" = true ]; then stage=candidate
           elif [ "$HANZO_CI_RELEASE" = true ]; then stage=release
           else stage=denied; fi
@@ -364,6 +374,24 @@ jobs:
           # in the publish job (the gating jobs hold a read-only token anyway);
           # a pull request's code never finds a write token on disk.
           persist-credentials: ${{ !startsWith(github.event_name, 'pull_request') }}
+
+      - name: Release ancestry (a tag publishes only commits the default branch holds)
+        if: github.job == 'cicd' && !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' && github.ref_type == 'tag'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # A release publishes what the default branch already holds: a v* tag
+          # whose commit is not an ancestor of the default branch authorizes
+          # nothing, and the check fails closed.
+          [ -n "$DEFAULT_BRANCH" ] || { echo "::error::this run names no default branch, so the tag cannot be checked against it"; exit 1; }
+          ct=$(git log -1 --format=%ct "$GITHUB_SHA" 2>/dev/null) || ct=
+          [ -n "$ct" ] || { echo "::error::the tagged commit is not in the checkout"; exit 1; }
+          git fetch -q --no-tags --shallow-since="@$((ct - 86400))" origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" || {
+            echo "::error::could not read $DEFAULT_BRANCH to check the tag against it; a release is refused"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" || {
+            echo "::error::tag $GITHUB_REF_NAME names ${GITHUB_SHA:0:7}, which is not on $DEFAULT_BRANCH; a release publishes only commits the default branch holds"; exit 1; }
+          echo "tag $GITHUB_REF_NAME is on $DEFAULT_BRANCH"
 
       - name: Check out this reusable's own tools
         # A reusable workflow's `run:` steps execute in the CALLER's workspace, so
@@ -582,7 +610,7 @@ jobs:
         # gating on everything, or in the share that runs "everything but" (`!`).
         # The other shares skip them; certclaims alone took 5 minutes of every
         # hanzo-inc/cloud share.
-        if: env.HANZO_CI_ROLE == 'test' && (inputs.gates == '' || startsWith(inputs.gates, '!'))
+        if: startsWith(github.job, 'test') && (inputs.gates == '' || startsWith(inputs.gates, '!'))
         # Two cheap refusals, run before anything is built or pushed, for a
         # defect class no later stage can see: a declaration and the reality it
         # describes disagreeing in silence.
@@ -665,7 +693,7 @@ jobs:
         # only annotates and never holds a release. Private repositories skip it.
         # One leg is enough: the commits are the same on both architectures.
         if: >-
-          env.HANZO_CI_ROLE == 'test' && matrix.runner == 'linux-amd64' &&
+          startsWith(github.job, 'test') && matrix.runner == 'linux-amd64' &&
           github.event.repository.private == false
         env:
           EVENT: ${{ github.event_name }}
@@ -842,13 +870,15 @@ jobs:
         #               and nothing else, handed to the one step that downloads
         #               dependencies (a step output, never the job environment).
         #
-        # The verify job runs no step here: its suites run repository code, and
-        # the rollback step reads its own credential when it needs one.
+        # The verify and candidate jobs run no step here: they run repository code,
+        # and the rollback step reads its own credential when it needs one.
         #
         # The IAM bearer that this step mints lives in this step's process in the
         # build and dependency modes; it is exported only in the deploy mode.
-        if: env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE != 'verify'
+        if: github.job != 'verify' && github.job != 'candidate' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         env:
+          KMS_JOB: ${{ github.job }}
+          KMS_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
@@ -921,10 +951,12 @@ jobs:
           case "$PATHQ" in ''|*[!A-Za-z0-9._/-]*|*..*|*//*) echo "::error::kms.path '$PATHQ' is not a plain path"; exit 1 ;; esac
           # Where this org's deploy credentials live, for the site step's token.
           { echo "path=$PATHQ"; echo "env=$ENV"; } >> "$GITHUB_OUTPUT"
-          case "${HANZO_CI_ROLE:-}:${HANZO_CI_RELEASE:-}" in
-            publish:true) MODE=deploy ;;
-            publish:*)    MODE=build ;;
-            *)            MODE=dependency ;;
+          # The job and the release authorization come from the workflow's own
+          # contexts, passed in this step's env; the job environment is not read.
+          case "${KMS_JOB:-}:${KMS_RELEASE:-}" in
+            cicd:true) MODE=deploy ;;
+            cicd:*)    MODE=build ;;
+            *)         MODE=dependency ;;
           esac
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           # A repo that DECLARES `build_secrets` has asserted its image is not
@@ -1265,7 +1297,7 @@ jobs:
         # writes them to a file scoped to git; GIT_TOKEN is not in its environment.
         # bin/apptoken authenticates itself (the run's ID token, else the org's
         # KMS client), so this step needs no bearer from the step above.
-        if: env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE == 'publish'
+        if: github.job == 'cicd' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
@@ -1284,7 +1316,7 @@ jobs:
           fi
 
       - name: Log in to GHCR (the KMS ghcr token, else the automatic token)
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         # ghcr.io AUTHENTICATES A PERSONAL ACCESS TOKEN (CLASSIC) OR THE JOB'S OWN
         # GITHUB_TOKEN, AND NOTHING ELSE: GitHub Docs, "Working with the Container
         # registry" — "GitHub Packages only supports authentication using a personal
@@ -1351,7 +1383,7 @@ jobs:
 
 
       - name: GHCR push credential (KMS write:packages token)
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         env:
           KUBECONFIG: ${{ steps.kms.outputs.kubeconfig }}
         # The per-job GITHUB_TOKEN can only push a
@@ -1430,7 +1462,7 @@ jobs:
         # refusal or an outage is a cold build and never a red one; the script
         # says which on the log.
         id: gocache
-        if: steps.gomod.outputs.file != '' && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE == 'test' && inputs.go-cache != 'false'
+        if: steps.gomod.outputs.file != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && startsWith(github.job, 'test') && inputs.go-cache != 'false'
         env:
           GOCACHE_SCOPE: ${{ inputs.gates }}|${{ inputs.scope }}
           # The store is reached with a bearer bin/cache mints in its own process.
@@ -1674,7 +1706,7 @@ jobs:
         # without a JDK. Guarded on the lane, not on a file: a repo with a
         # `client:` block needs it in every language, and a repo without one
         # never pays for it.
-        if: env.HANZO_CI_ROLE == 'publish' && (hashFiles('hanzo.yml') != '')
+        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request'))) && (hashFiles('hanzo.yml') != '')
         run: |
           set -euo pipefail
           yq -e '.client' hanzo.yml >/dev/null 2>&1 || { echo "no client: lane — skipping JDK"; exit 0; }
@@ -1728,7 +1760,7 @@ jobs:
         # whatever hanzoai/openapi's main happened to be rather than from the
         # document this tree names. A gate whose input moves is a gate two runs
         # of one commit can disagree about.
-        if: env.HANZO_CI_ROLE == 'publish' && (hashFiles('hanzo.yml') != '')
+        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request'))) && (hashFiles('hanzo.yml') != '')
         id: client
         env:
           # No credential: the document comes from api.hanzo.ai and the driver from
@@ -2003,7 +2035,7 @@ jobs:
         # tree that builds reads as broken code.
         #
         # Choosing a host is not this step's concern. Authenticating one is.
-        if: steps.gomod.outputs.file != '' && env.HANZO_CI_TRUSTED == 'true'
+        if: steps.gomod.outputs.file != '' && startsWith(github.job, 'test') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
           OWNER: ${{ github.repository_owner }}
@@ -2070,7 +2102,7 @@ jobs:
         # condition is a hashFiles('**/…'), because each of those walks the whole
         # workspace and a restored tree is walked with it. bin/jscache says what
         # it found; a miss or an outage compiles from nothing as before.
-        if: hashFiles('package.json') != '' && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE != 'verify'
+        if: hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && (startsWith(github.job, 'test') || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')))
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -2118,7 +2150,7 @@ jobs:
         # is the thing that passes or fails the phase. The split is the point — a
         # flag can only say what was INTENDED, a count says what HAPPENED, and the
         # verdict is taken from the count.
-        if: env.HANZO_CI_ROLE == 'test' && (inputs.tests != 'false')
+        if: startsWith(github.job, 'test') && (inputs.tests != 'false')
         env:
           GATES: ${{ inputs.gates }}
           GOMOD: ${{ steps.gomod.outputs.file }}
@@ -2282,7 +2314,7 @@ jobs:
         # that published is done before this one starts. HANZO_SITE_URL is the
         # first site's live address and HANZO_SITES every site's, one
         # `slug url` per line.
-        if: env.HANZO_CI_ROLE == 'verify' && env.HANZO_CI_TRUSTED == 'true'
+        if: github.job == 'verify' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         run: |
           set +e -uo pipefail
           d="$RUNNER_TEMP/verify"; mkdir -p "$d"
@@ -2308,7 +2340,7 @@ jobs:
         # release it replaced (kept by the publish step), unless a newer publish
         # has replaced this run's since, and tells hanzo.yml's `page:` addresses
         # and the commit's author by email (POST /v1/notify/send).
-        if: failure() && steps.verify.outcome == 'failure'
+        if: failure() && github.job == 'verify' && steps.verify.outcome == 'failure'
         env:
           API: ${{ vars.API_ENDPOINT || 'https://api.hanzo.ai' }}
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
@@ -2370,7 +2402,7 @@ jobs:
         # of these steps runs and a receipt always exists. Should a Hanzo Git ever make
         # both false — which is precisely how this input failed before — there is
         # no receipt, and the verdict refuses rather than reports green.
-        if: env.HANZO_CI_ROLE == 'test' && (inputs.tests == 'false')
+        if: startsWith(github.job, 'test') && (inputs.tests == 'false')
         run: |
           set -euo pipefail
           echo "${GITHUB_SHA:-} off 0" > "${RUNNER_TEMP:-/tmp}/tests.receipt"
@@ -2409,6 +2441,10 @@ jobs:
           # per job in this file; no caller input reaches either.
           if [ "${HANZO_CI_ROLE:-}" = verify ]; then
             say "**Tests: gated before the publish; this job verifies the live site.**"
+            exit 0
+          fi
+          if [ "${HANZO_CI_ROLE:-}" = candidate ]; then
+            say "**Tests: gated by the test job; this job checks the client projection and builds binaries.**"
             exit 0
           fi
           if [ "${HANZO_CI_ROLE:-}" = publish ]; then
@@ -2484,7 +2520,7 @@ jobs:
         # platform's own browser client, so the only token it admits is one that
         # a sign-in mints and no build holds one. One job, one address, and it is
         # the address that can answer.
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode == 'delegate') && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && (inputs.mode == 'delegate') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         env:
           # `/v1/build`, FLAT, because building is its own service rather than
           # something platform owns — cloud registers it there and at no other
@@ -2855,7 +2891,7 @@ jobs:
         #
         # Nothing here needs the toolchains above it and Deploy still follows it,
         # so the ordering costs nothing and a red gate produces no image at all.
-        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' || env.HANZO_CI_PR == 'true')
+        if: github.job == 'cicd' && (inputs.mode != 'delegate' || startsWith(github.event_name, 'pull_request'))
         run: |
           set -euo pipefail
           # Test-only callers (hanzo.yml without `images:` — e.g. a repo whose
@@ -3147,7 +3183,7 @@ jobs:
         # does.) The repo's OWN tag lane publishes to its registry; this only
         # mints the tag that starts it, so the publish credential stays where the
         # publish is.
-        if: env.HANZO_CI_ROLE == 'publish' && (steps.client.outputs.ran == '1' && steps.client.outputs.changed == '1' && github.event_name != 'pull_request') && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && (steps.client.outputs.ran == '1' && steps.client.outputs.changed == '1' && github.event_name != 'pull_request') && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
         run: |
@@ -3352,7 +3388,7 @@ jobs:
           fi
 
       - name: Build & publish binaries (per hanzo.yml)
-        if: env.HANZO_CI_ROLE == 'publish'
+        if: (github.job == 'candidate' || (github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')))
         # The plugin lane. `images:` ships an OCI image a CLUSTER runs;
         # `binaries:` ships an EXECUTABLE a RUNNING HOST installs — a zip plugin
         # (`zip.Load(zip.Plugin{URL, Sum})`), which fetches the artifact,
@@ -3631,7 +3667,7 @@ jobs:
         # scope-miss on one is carried by the other. ONE pair for the estate: an
         # index account is a fact about the account, not about a repository, so it
         # is read from one name here rather than resealed per repo.
-        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag') && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && (github.ref_type == 'tag') && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -3810,7 +3846,7 @@ jobs:
         # should reach the edge. Tying them meant a delegated build shipped the
         # image and left the site on its previous release, which is the half-roll
         # this lane exists to avoid.
-        if: env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE == 'publish' && env.HANZO_CI_RELEASE == 'true'
+        if: github.job == 'cicd' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && (!startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false')
         env:
           API: ${{ vars.API_ENDPOINT || 'https://api.hanzo.ai' }}
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
@@ -3924,7 +3960,7 @@ jobs:
         # default branch. Repository code can alter the environment of every step
         # after it, so a credential spent after the gate is spent only where the
         # code is merged: never on a pull request, never on a tag.
-        if: (success() || failure()) && hashFiles('package.json') != '' && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE != 'verify' && (env.HANZO_CI_ROLE == 'publish' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch))
+        if: (success() || failure()) && hashFiles('package.json') != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && ((github.job == 'cicd' && !startsWith(github.event_name, 'pull_request')) || (startsWith(github.job, 'test') && github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch))
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -3941,7 +3977,7 @@ jobs:
         # Repository code can alter the environment of every step after it, so
         # this step, which spends a credential, runs only on a push to the default
         # branch, where the code is merged: never on a pull request or a tag.
-        if: (success() || failure()) && steps.gomod.outputs.file != '' && env.HANZO_CI_TRUSTED == 'true' && env.HANZO_CI_ROLE == 'test' && inputs.go-cache != 'false' && (github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+        if: (success() || failure()) && steps.gomod.outputs.file != '' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && startsWith(github.job, 'test') && inputs.go-cache != 'false' && (github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
@@ -4065,6 +4101,28 @@ jobs:
       HANZO_CI_TESTED: ${{ needs.test.result == 'success' && 'success' || needs.test-amd64.result }}
       HANZO_CI_GATED: ${{ inputs.test-runners }}
     # The same steps as `test`; HANZO_CI_ROLE decides which of them run here.
+    steps: *steps
+
+  # The pull request's client check and binaries build. They run repository code
+  # (a generator, a build command), so they run here and not in `cicd`: this job
+  # holds a read-only token and no credential, and `cicd` on a pull request builds
+  # the candidate image only. A fork never reaches it.
+  candidate:
+    if: startsWith(github.event_name, 'pull_request') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && inputs.gates == ''
+    runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || fromJson(inputs.runner) }}
+    permissions:
+      contents: read
+    env:
+      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      HANZO_CI_ROLE: candidate
+      HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
+      # A pull request (fork or not) is a candidate: it is built, tested and
+      # attested, and publishes nothing. RELEASE is the one authorization to
+      # promote: a non-PR event (a push, a tag, a dispatch is made by an identity
+      # with write access) and the org/repo variable HANZO_CI_RELEASE not 'false'.
+      # Empty or unevaluated reads as not authorized.
+      HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
+      HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
     steps: *steps
 
   # The live site, verified: hanzo.yml's `verify:` suites run once a publish has
