@@ -160,6 +160,28 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/zccache; rm -f /tmp/zccache.tgz; \
     zccache --version
 
+# Rust, system-wide: the cargo gates of node, engine and the Lux repos run on
+# this image, whose RUSTC_WRAPPER and cargo config below assume a toolchain that
+# was never installed, so every `cargo` step answered "command not found". The
+# pinned toolchain and rustup-init digest make the image reproducible; a job
+# needing another channel installs it with rustup into a path of its own.
+ARG RUST_VERSION=1.100.1
+ARG RUSTUP_INIT_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_INIT_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+ENV PATH=/opt/cargo/bin:$PATH
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) t=x86_64-unknown-linux-gnu; sum="$RUSTUP_INIT_SHA256_AMD64" ;; \
+      arm64) t=aarch64-unknown-linux-gnu; sum="$RUSTUP_INIT_SHA256_ARM64" ;; \
+      *) exit 1 ;; esac; \
+    curl -fsSL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/dist/$t/rustup-init"; \
+    echo "$sum  /tmp/rustup-init" | sha256sum -c -; \
+    chmod 0755 /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" -c clippy -c rustfmt; \
+    rm -f /tmp/rustup-init; \
+    cargo --version; rustc --version
+
 ENV RUSTC_WRAPPER=/usr/local/bin/zccache \
     ZCCACHE_PATH_REMAP=auto \
     ZCCACHE_CACHE_SIZE_BYTES=16106127360 \
@@ -228,7 +250,8 @@ RUN useradd -m -u 1001 -s /bin/bash runner \
  && chown -R runner:runner /data "$RUNNER_TOOL_CACHE" "$COREPACK_HOME" /home/runner/.cache
 
 RUN mkdir -p /home/runner/.cargo && printf '[build]\nrustc-wrapper = "/usr/local/bin/zccache"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n\n[target.aarch64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n' > /home/runner/.cargo/config.toml \
- && chown -R runner:runner /home/runner/.cargo
+ && cp /home/runner/.cargo/config.toml /opt/cargo/config.toml \
+ && chown -R runner:runner /home/runner/.cargo /opt/cargo /opt/rustup
 
 USER runner
 WORKDIR /data
