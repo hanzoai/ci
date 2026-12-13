@@ -134,7 +134,12 @@ while IFS= read -r line; do
   ref="${BASH_REMATCH[2]}"
   tag="${ref##*golang:}"
   # resolve ${VAR} / $VAR against the ARG defaults
+  # Bounded: an ARG that names itself (`ARG V=$V`) would substitute forever, so
+  # a tag still holding a variable after 16 rounds names no version.
+  depth=0
   while [[ $tag =~ \$\{?([A-Za-z_][A-Za-z0-9_]*)\}? ]]; do
+    depth=$((depth+1))
+    [ "$depth" -le 16 ] || { tag=""; break; }
     name="${BASH_REMATCH[1]}"; sub="${args[$name]:-}"
     [ -z "$sub" ] && { tag=""; break; }
     tag="${tag//\$\{$name\}/$sub}"; tag="${tag//\$$name/$sub}"

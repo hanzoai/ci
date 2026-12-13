@@ -36,6 +36,14 @@ t "minor below floor is refused"          1 1.26.5 'FROM golang:1.25-alpine'
 t "ancient relic is refused"              1 1.26.4 'FROM golang:1.10.1'
 t "second stage is checked too"           1 1.26.5 'FROM node:22 AS web' 'FROM golang:1.26.1-bookworm AS api'
 
+# --- a self-referencing ARG ends instead of looping --------------------------
+# `ARG V=$V` substitutes into itself forever; the check gives up and names no
+# version. timeout makes a regression a failure rather than a hang.
+d="$tmp/selfref"; mkdir -p "$d"; printf 'module x\n\ngo 1.26.5\n' > "$d/go.mod"
+printf 'ARG V=$V\nFROM golang:$V\n' > "$d/Dockerfile"
+if (cd "$d" && timeout 10 bash "$GOVER" Dockerfile . >/dev/null 2>&1); then printf 'ok    %-56s\n' "a self-referencing ARG terminates"
+else printf 'FAIL  %-56s\n' "a self-referencing ARG terminates"; fail=1; fi
+
 # --- the allowances ---------------------------------------------------------
 t "exact match builds"                    0 1.26.5 'FROM golang:1.26.5-alpine'
 t "newer image than floor is fine"        0 1.26.4 'FROM golang:1.26.5-alpine'
