@@ -284,6 +284,9 @@ test:
     # The release-ancestry step lifted out of build.yml and run against real git:
     # a v* tag publishes only a commit the default branch holds.
     run: bash bin/ancestry_test.sh
+  - name: jobid
+    # The job-identity allowlist, bare and path-qualified ids, lifted out of build.yml.
+    run: bash bin/jobid_test.sh
   - name: credscope
     # The KMS step lifted out of build.yml and run once per job role against a
     # stub KMS: only the publish job on a release event exports the publish

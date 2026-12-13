@@ -353,10 +353,16 @@ jobs:
         run: |
           # Every credential decision below is made on the job's identity, so an
           # id this file does not know is refused rather than treated as a role.
-          case "$JOB" in
+          # A reusable workflow's job may be reported bare (`cicd`) or under its
+          # caller's path (`caller/cicd`): the last path segment, trimmed, is the
+          # id. The raw value is logged. Only this file's own job names pass.
+          echo "github.job (raw): '$JOB'"
+          job=${JOB##*/}; job=${job#"${job%%[![:space:]]*}"}; job=${job%"${job##*[![:space:]]}"}
+          case "$job" in
             test|test-amd64|test-advisory|candidate|cicd|verify) ;;
             *) echo "::error::job '$JOB' is not one of the jobs this workflow defines; refusing to run it with credentials in scope"; exit 1 ;;
           esac
+          [ "$job" = "$JOB" ] || echo "::warning::github.job is '$JOB', not the bare '$job'; steps that compare it to the bare name will skip, which holds the run at no credentials"
           if [ "$HANZO_CI_PR" = true ]; then stage=candidate
           elif [ "$HANZO_CI_RELEASE" = true ]; then stage=release
           else stage=denied; fi
