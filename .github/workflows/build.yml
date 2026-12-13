@@ -373,8 +373,8 @@ jobs:
         # system config and the XDG config directory are this job's own.
         run: |
           set -euo pipefail
-          d="$RUNNER_TEMP/cfg"; mkdir -p "$d/xdg"; : > "$d/goenv"; : > "$d/gitconfig"
-          { echo "GOENV=$d/goenv"; echo "GIT_CONFIG_GLOBAL=$d/gitconfig"; echo "GIT_CONFIG_SYSTEM=/dev/null"; echo "XDG_CONFIG_HOME=$d/xdg"; } >> "$GITHUB_ENV"
+          d="$RUNNER_TEMP/cfg"; mkdir -p "$d/xdg"; : > "$d/goenv"; : > "$d/gitconfig"; : > "$d/.curlrc"; : > "$d/npmrc"
+          { echo "CURL_HOME=$d"; echo "NPM_CONFIG_USERCONFIG=$d/npmrc"; echo "NPM_CONFIG_GLOBALCONFIG=$d/npmrc"; echo "GOENV=$d/goenv"; echo "GIT_CONFIG_GLOBAL=$d/gitconfig"; echo "GIT_CONFIG_SYSTEM=/dev/null"; echo "XDG_CONFIG_HOME=$d/xdg"; } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
         with:
@@ -2670,6 +2670,12 @@ jobs:
             ctx=$(echo "$img"|jq -r '.context // "."')
             df=$(echo "$img"|jq -r '.dockerfile // ((.context // ".")+"/Dockerfile")'); df="${df#./}"
             sfx=$(echo "$img"|jq -r '."tag-suffix" // ""')
+            # name, repo and tag-suffix are spliced into build arguments and file
+            # names, so each is a plain token: a comma, slash or `..` in one would
+            # change what the build writes and where.
+            echo "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "::error::image name '$name' is not a plain token"; exit 1; }
+            echo "$repo" | grep -Eq '^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+$' || { echo "::error::image repo '$repo' is not an OCI repository name"; exit 1; }
+            echo "$sfx" | grep -Eq '^[A-Za-z0-9._-]*$' || { echo "::error::tag-suffix '$sfx' is not a plain token"; exit 1; }
             # A build context below the repo root is sent to the door as
             # `context`. The door clones the repository at this commit and scopes
             # the build to that directory (BuildKit contextsubdir); the Dockerfile
@@ -2966,6 +2972,12 @@ jobs:
             # (e.g. "ce"/"ee") it qualifies every tag; when absent the tags are
             # clean (no trailing dash). Build + deploy must agree on this shape.
             sfx=$(echo "$img"|jq -r '."tag-suffix" // ""')
+            # name, repo and tag-suffix are spliced into build arguments and file
+            # names, so each is a plain token: a comma, slash or `..` in one would
+            # change what the build writes and where.
+            echo "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || { echo "::error::image name '$name' is not a plain token"; exit 1; }
+            echo "$repo" | grep -Eq '^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)+$' || { echo "::error::image repo '$repo' is not an OCI repository name"; exit 1; }
+            echo "$sfx" | grep -Eq '^[A-Za-z0-9._-]*$' || { echo "::error::tag-suffix '$sfx' is not a plain token"; exit 1; }
             # `platforms:` names the architectures the image must RUN on, and the
             # default is BOTH — the same default the door lane above reads, stated
             # once for the two of them.
@@ -3141,7 +3153,7 @@ jobs:
               cand="$repo:sha-$GITHUB_SHA${sfx:+-$sfx}"
               meta="$RUNNER_TEMP/candidate-$name.json"; oci="$RUNNER_TEMP/candidate-$name.oci.tar"
               docker buildx build --builder "$CB" --platform "$plats" ${BARGS[@]+"${BARGS[@]}"} $PROV ${GIT_TOKEN:+--secret id=gh_token,env=GIT_TOKEN} ${PACKAGE_TOKEN:+--secret id=package_token,env=PACKAGE_TOKEN} \
-                --sbom=true --provenance=mode=max --metadata-file "$meta" --output "type=oci,dest=$oci,name=$cand" -f "$df" "$ctx"
+                --sbom=true --provenance=mode=max --metadata-file "$meta" --output "type=oci,dest=$oci" -t "$cand" -f "$df" "$ctx"
               dig=$(jq -r '."containerimage.digest" // empty' "$meta")
               [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::candidate $cand produced no digest"; exit 1; }
               echo "candidate $cand @ $dig [$plats] with SBOM and provenance; NOT pushed"
