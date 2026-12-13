@@ -263,6 +263,11 @@ test:
       # or an event payload) may appear inside a script body, in any workflow.
       bad=$(for w in .github/workflows/*.yml .github/actions/*/action.yml; do [ -f "$w" ] || continue; yq -r '(.jobs[].steps[]?, .runs.steps[]?) | select(.run != null) | .name + "\t" + .run' "$w" | sed -E 's/\$\{\{ *github\.(sha|repository|ref_type|job|server_url|run_id) *\}\}//g' | grep -F '${{' | cut -f1 | sort -u | sed "s|^|$w: |"; done)
       [ -z "$bad" ] || { echo "::error::these scripts interpolate \${{ }} values other than the runner-fixed allow-list; pass them through env:"; echo "$bad"; exit 1; }
+      # Which jobs may take the KMS client is a positive list of job ids, never
+      # "any job but these": an id this file does not name gets no credential.
+      kif=$(grep -F -A40 "      - name: Fetch credentials from KMS" "$f" | grep -m1 '^        if: ')
+      case "$kif" in *"github.job !="*) echo "::error::the KMS step excludes jobs with != ; it must list the jobs that may take it"; exit 1 ;; esac
+      echo "$kif" | grep -qF "github.job == 'cicd'" || { echo "::error::the KMS step does not name its jobs"; exit 1; }
       # The pull request's repository-code lanes are not in the publish job.
       for s in 'Client — regenerate from the release document (per hanzo.yml)' 'Build & publish binaries (per hanzo.yml)'; do
         grep -F "      - name: $s" -A60 "$f" | grep -m1 '^        if: ' | grep -qF "github.job == 'candidate'" || {

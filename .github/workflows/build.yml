@@ -366,7 +366,7 @@ jobs:
           if [ "$HANZO_CI_PR" = true ]; then stage=candidate
           elif [ "$HANZO_CI_RELEASE" = true ]; then stage=release
           else stage=denied; fi
-          echo "stage=$stage job=${{ github.job }} event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
+          echo "stage=$stage job=$JOB event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
           case "$stage" in
             candidate) echo "::notice::candidate: this run builds and attests; it pushes no release tag, moves no pin, deploys nothing" ;;
             denied)    echo "::notice::release denied: vars.HANZO_CI_RELEASE is 'false'; this run publishes nothing" ;;
@@ -890,7 +890,7 @@ jobs:
         #
         # The IAM bearer that this step mints lives in this step's process in the
         # build and dependency modes; it is exported only in the deploy mode.
-        if: github.job != 'verify' && github.job != 'candidate' && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
+        if: (github.job == 'cicd' || github.job == 'test' || github.job == 'test-amd64' || github.job == 'test-advisory') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
         env:
           KMS_JOB: ${{ github.job }}
           KMS_SAVE: ${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch }}
