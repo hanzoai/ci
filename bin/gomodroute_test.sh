@@ -15,7 +15,8 @@ w="$tmp/w"; git init -q "$w"; ( cd "$w" && git -c user.email=a@b -c user.name=n 
 gc="$tmp/gitconfig"
 : > "$gc"
 printf 'module x\n\nrequire (\n\tgithub.com/luxfi/onproxy v1.0.0\n\tgithub.com/luxfi/anon v1.0.0\n)\n' > "$tmp/go.mod"
-run() { HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
+mkdir -p "$tmp/forge/luxfi"
+run() { HANZO_FORGE_ORIGIN="file://$tmp/forge" HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
 
 : > "$tmp/out.cfg"
 out=$(run bash "$R" "$tmp/go.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
@@ -33,6 +34,17 @@ out=$(HANZO_DEP_TOKEN=s3cr3t-token run bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg
   && ok "unreachable module with a credential gets a per-repo rewrite and extraheader" || no "route rc=$rc"
 ! grep -q 's3cr3t-token' "$tmp/out.cfg" "$tmp/err" && [ "$out" = "GOPRIVATE=github.com/luxfi/hidden" ] && ok "token appears in no output, URL or error (config holds it base64 in a header)" || no "token leaked"
 [ "$(grep -c insteadOf "$tmp/out.cfg")" = 1 ] && ok "one repo rewritten, not the owner" || no "rewrite is wider than one repo"
+
+# A module neither on the proxy nor readable on GitHub, but anonymously readable on
+# the forge: routed there for that repo only, with no credential of any kind.
+git init -q --bare "$tmp/forge/luxfi/hidden.git"
+( cd "$w" && git push -q "$tmp/forge/luxfi/hidden.git" HEAD:refs/heads/main v1.0.0 )
+: > "$tmp/out.cfg"
+out=$(run bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
+[ "$rc" = 0 ] && [ "$out" = "GOPRIVATE=github.com/luxfi/hidden" ] && grep -qF "insteadOf = https://github.com/luxfi/hidden" "$tmp/out.cfg" \
+  && ! grep -qiE 'extraheader|authorization' "$tmp/out.cfg" && [ "$(grep -c insteadOf "$tmp/out.cfg")" = 1 ] \
+  && ok "a forge-anonymous module is routed to the forge for that repo with no credential" || no "forge route rc=$rc out=$out cfg=$(cat "$tmp/out.cfg")"
+rm -rf "$tmp/forge/luxfi/hidden.git"
 
 mkdir "$tmp/d"; printf 'RUN git config --global url."https://forge.hanzo.ai/luxfi/".insteadOf "https://github.com/luxfi/"\n' > "$tmp/d/Dockerfile"
 bash "$L" "$tmp/d" >/dev/null 2>&1 && no "gitrewrite accepted a credential-less forge rewrite" || ok "gitrewrite refuses a credential-less forge rewrite"

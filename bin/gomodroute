@@ -7,6 +7,10 @@
 # For each `github.com/<owner>/<repo> vX` in a Hanzo namespace:
 #   served by the module proxy        left alone: verified against the sumdb.
 #   tag readable ANONYMOUSLY on GitHub  fetched direct from GitHub, no rewrite.
+#   tag readable ANONYMOUSLY on the forge  routed to git.hanzo.ai for THAT repo
+#                                     only, with no credential: the forge is the
+#                                     source and the module's go.sum hash still
+#                                     verifies (GOPRIVATE skips only the sumdb).
 #   neither                           routed to git.hanzo.ai for THAT repo only,
 #                                     authenticated by HANZO_DEP_TOKEN as an
 #                                     http.extraheader scoped to that repo's URL.
@@ -37,6 +41,7 @@ export GIT_TERMINAL_PROMPT=0
 GIT=$(command -v git) || { echo "::error::gomodroute: git not found" >&2; exit 1; }
 scrub=$(mktemp -d); trap 'rm -rf "$scrub"' EXIT
 origin=${HANZO_GIT_ORIGIN:-https://github.com}
+forge=${HANZO_FORGE_ORIGIN:-https://git.hanzo.ai}
 anon() {
   env -i PATH="$(dirname "$GIT"):/usr/bin:/bin" HOME="$scrub" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false \
@@ -54,6 +59,13 @@ done | sort -u | while read -r m v; do
   if anon "$origin/${root#github.com/}.git" "refs/tags/$v"; then
     echo "P $m" ; continue
   fi
+  # The forge serves what it mirrors to anyone: when it carries the tag
+  # anonymously the dependency needs no credential at all.
+  if anon "$forge/${root#github.com/}.git" "refs/tags/$v"; then
+    path=${root#github.com/}
+    printf '[url "%s/%s"]\n\tinsteadOf = https://github.com/%s\n' "$forge" "$path" "$path" >> "$cfg"
+    echo "F $m" ; continue
+  fi
   if [ -z "${HANZO_DEP_TOKEN:-}" ]; then
     echo "E $m@$v is not on the module proxy and not anonymously readable on GitHub, and no dependency credential (HANZO_DEP_TOKEN, KMS GIT_DEP_CLIENT_ID/GIT_DEP_CLIENT_SECRET) is available" ; continue
   fi
@@ -66,6 +78,7 @@ done > "${cfg}.routes"
 while read -r k rest; do
   case "$k" in
     P) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest read direct from GitHub (anonymous)" >&2 ;;
+    F) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest routed to the forge (anonymous, this repo only)" >&2 ;;
     R) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest routed to git.hanzo.ai (dependency credential, this repo only)" >&2 ;;
     E) echo "::error::gomodroute: $rest" >&2; rc=1 ;;
   esac
