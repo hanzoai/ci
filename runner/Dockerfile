@@ -32,6 +32,21 @@ RUN set -eux; \
     cd /src; git checkout "$GIT_RUNNER_REV"; \
     CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags "-s -w" -o /out/git-runner .
 
+# spa, built from hanzoai/spa: native Go static-site builder/server used by
+# @hanzo/gui repos (e.g. hanzo-inc/app). Baked into the runner image so jobs
+# never try to extract it through a container daemon inside the daemonless
+# visor sandbox.
+FROM golang:1.27.1-bookworm AS spa
+ARG SPA_VERSION=v1.4.13
+ARG SPA_REV=8f3db2ba41793e5f295c3b983d4b9ed839788927
+ENV GIT_TERMINAL_PROMPT=0 \
+    GOPROXY=https://proxy.golang.org,direct \
+    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*
+RUN set -eux; \
+    git clone https://github.com/hanzoai/spa /src; \
+    cd /src; git checkout "$SPA_REV"; \
+    CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags "-s -w -X main.version=${SPA_VERSION}" -o /out/spa .
+
 FROM ubuntu:24.04
 
 # The build door pushes with its own credential, so ghcr links the package to
@@ -187,6 +202,10 @@ RUN install -m0755 -d /etc/apt/keyrings \
 COPY --from=git-runner /out/git-runner /usr/local/bin/git-runner
 RUN git-runner --version
 
+# spa: native Go static-site builder/server for @hanzo/gui repos.
+COPY --from=spa /out/spa /usr/local/bin/spa
+RUN spa --version
+
 # The hanzo CLI, so a job can reach the cloud it builds for rather than
 # re-implementing a piece of it in shell.
 RUN set -eux; \
@@ -233,6 +252,19 @@ RUN mkdir -p /home/runner/.cargo && printf '[build]\nrustc-wrapper = "/usr/local
 USER runner
 WORKDIR /data
 RUN chown -R runner:runner /opt/actions-runner
+
+# Rust toolchain (rustup + stable cargo/rustc/rustfmt/clippy), owned by runner
+# so both direct `cargo test` jobs (hanzoai/node) and `dtolnay/rust-toolchain`
+# target adds (`rustup target add ...`) work inside the non-root visor sandbox.
+ENV RUSTUP_HOME=/home/runner/.rustup \
+    CARGO_HOME=/home/runner/.cargo \
+    PATH=/home/runner/.cargo/bin:$PATH
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable --component rustfmt,clippy; \
+    rustup --version; \
+    cargo --version; \
+    RUSTC_WRAPPER="" rustc --version
 
 # The actions build.yml declares, already cloned where the act runner looks for
 # them: ~/.cache/act/<sha256 of the `uses:` string>, every ref the remote
