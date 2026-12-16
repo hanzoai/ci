@@ -38,6 +38,9 @@ func TestTheBearerIsExchangedKeptAndRenewed(t *testing.T) {
 		if r.Form.Get("resource") != "hanzo-git" {
 			t.Errorf("exchange asked for audience %q, not the forge's", r.Form.Get("resource"))
 		}
+		if r.Form.Get("scope") != "read:repository" {
+			t.Errorf("exchange asked for scope %q, not to read repositories", r.Form.Get("scope"))
+		}
 		n := calls.Add(1)
 		w.Write([]byte(`{"access_token":"bearer-` + string(rune('0'+n)) + `","expires_in":` + expires + `}`))
 	}))
