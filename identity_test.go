@@ -35,6 +35,9 @@ func TestTheBearerIsExchangedKeptAndRenewed(t *testing.T) {
 		if r.Form.Get("grant_type") != bearerGrant || r.Form.Get("assertion") != "pod-assertion" {
 			t.Errorf("exchange carried grant %q assertion %q", r.Form.Get("grant_type"), r.Form.Get("assertion"))
 		}
+		if r.Form.Get("resource") != "hanzo-git" {
+			t.Errorf("exchange asked for audience %q, not the forge's", r.Form.Get("resource"))
+		}
 		n := calls.Add(1)
 		w.Write([]byte(`{"access_token":"bearer-` + string(rune('0'+n)) + `","expires_in":` + expires + `}`))
 	}))

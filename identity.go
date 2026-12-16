@@ -25,6 +25,9 @@ import (
 
 const (
 	bearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	// forgeResource is who the bearer is for (RFC 8707). The forge accepts a token
+	// that names it as its audience and no other, so the exchange asks for it.
+	forgeResource = "hanzo-git"
 	// renewBefore is how long before expiry a bearer is replaced, so a request
 	// never carries one that ends in flight.
 	renewBefore = 5 * time.Minute
@@ -74,7 +77,7 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read workload assertion: %w", err)
 	}
-	form := url.Values{"grant_type": {bearerGrant}, "assertion": {strings.TrimSpace(string(assertion))}}
+	form := url.Values{"grant_type": {bearerGrant}, "assertion": {strings.TrimSpace(string(assertion))}, "resource": {forgeResource}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.issuer+"/v1/iam/oauth/token", strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
