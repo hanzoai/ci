@@ -14,14 +14,15 @@ import (
 	"time"
 )
 
-// identity.go is how this service proves who it is to Hanzo Git.
+// identity.go is how this service reads Hanzo Git for the organization it watches.
 //
-// The forge accepts only a Hanzo IAM token, so there is nothing to store: the
-// pod already carries a ServiceAccount token the kubelet minted for it, for the
-// IAM audience, and IAM exchanges it (RFC 7523) for a bearer that lasts about an
-// hour. The bearer is kept in memory, renewed shortly before it ends, and never
-// written anywhere. Whoever the pod's account is, the forge decides what that
-// subject may read.
+// The forge accepts only a person's Hanzo IAM token, never an application's own, so this
+// service holds no account of its own. What it holds is a credential the owner of the
+// organization it watches minted through IAM for that organization (read:repository, a
+// file mounted from KMS): IAM exchanges it (RFC 7523) for a bearer that lasts about an
+// hour. The bearer is kept in memory, renewed shortly before it ends, and never written
+// anywhere. What it reads is that organization's, and what it used is billed to it. With
+// no credential mounted the service starts closed.
 
 const (
 	bearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -29,20 +30,20 @@ const (
 	// that names it as its audience and no other, so the exchange asks for it.
 	forgeResource = "hanzo-git"
 	// forgeScope is what the bearer may do there: the board reads repositories and
-	// nothing else. IAM keeps of it only what the board's application holds.
+	// nothing else, and IAM keeps of it only what the credential was minted with.
 	forgeScope = "read:repository"
 	// renewBefore is how long before expiry a bearer is replaced, so a request
 	// never carries one that ends in flight.
 	renewBefore = 5 * time.Minute
 )
 
-// workloadAssertion is where the kubelet projects the token, and workloadIssuer
-// is the IAM that exchanges it. Both are the names the rest of the fleet reads.
-func workloadAssertion() string {
-	return env("HANZO_SA_TOKEN", "/var/run/secrets/hanzo/iam/token")
+// credentialFile is where the organization's owner's credential is mounted, and
+// issuerURL is the IAM that exchanges it.
+func credentialFile() string {
+	return env("HANZO_IAM_ASSERTION", "/var/run/secrets/hanzo/iam/credential")
 }
 
-func workloadIssuer() string {
+func issuerURL() string {
 	return strings.TrimRight(env("HANZO_IAM_URL", "https://hanzo.ai"), "/")
 }
 
@@ -57,14 +58,14 @@ type identity struct {
 }
 
 func newIdentity() *identity {
-	return &identity{file: workloadAssertion(), issuer: workloadIssuer(), client: &http.Client{Timeout: 15 * time.Second}}
+	return &identity{file: credentialFile(), issuer: issuerURL(), client: &http.Client{Timeout: 15 * time.Second}}
 }
 
-// mounted reports whether the pod carries an assertion at all, so a deployment
+// mounted reports whether the pod carries the credential at all, so a deployment
 // without one fails closed at start instead of at the first read.
 func (i *identity) mounted() error {
 	if _, err := os.Stat(i.file); err != nil {
-		return fmt.Errorf("no workload identity mounted at %s", i.file)
+		return fmt.Errorf("no organization credential mounted at %s", i.file)
 	}
 	return nil
 }
@@ -78,7 +79,7 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	}
 	assertion, err := os.ReadFile(i.file)
 	if err != nil {
-		return "", fmt.Errorf("read workload assertion: %w", err)
+		return "", fmt.Errorf("read the organization credential: %w", err)
 	}
 	form := url.Values{"grant_type": {bearerGrant}, "assertion": {strings.TrimSpace(string(assertion))}, "resource": {forgeResource}, "scope": {forgeScope}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.issuer+"/v1/iam/oauth/token", strings.NewReader(form.Encode()))
@@ -89,19 +90,19 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	req.Header.Set("Accept", "application/json")
 	resp, err := i.client.Do(req)
 	if err != nil {
-		return "", errors.New("IAM workload exchange unreachable")
+		return "", errors.New("IAM credential exchange unreachable")
 	}
 	defer resp.Body.Close()
 	// A refusal never quotes the body: a token response carries credentials.
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("IAM workload exchange answered HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("IAM credential exchange answered HTTP %d", resp.StatusCode)
 	}
 	var answer struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer) != nil || answer.AccessToken == "" {
-		return "", errors.New("IAM workload exchange returned no token")
+		return "", errors.New("IAM credential exchange returned no token")
 	}
 	i.bearer = answer.AccessToken
 	i.until = time.Now().Add(time.Duration(answer.ExpiresIn) * time.Second)

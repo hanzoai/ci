@@ -57,7 +57,9 @@ cd.hanzo.ai.
 
 `ci` reads the cluster through its own ServiceAccount — get and list on
 workloads, nothing else, no stored credential — and reads `hanzo/universe`
-through the Hanzo Git token it already holds. In `charts/app/values/hanzo/ci.yaml`:
+with the read credential the owner of the `hanzo` organization minted for it through IAM
+(`HANZO_IAM_ASSERTION`, a mounted file): no account of its own, so what it reads is that
+organization's and what it used is billed to it. In `charts/app/values/hanzo/ci.yaml`:
 
 ```yaml
 rbac:

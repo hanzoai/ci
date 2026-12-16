@@ -18,7 +18,7 @@ func mountAssertion(t *testing.T) string {
 	if err := os.WriteFile(f, []byte("pod-assertion\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HANZO_SA_TOKEN", f)
+	t.Setenv("HANZO_IAM_ASSERTION", f)
 	return f
 }
 
@@ -82,8 +82,8 @@ func TestARefusedExchangeIsNamedAndQuotesNothing(t *testing.T) {
 // Without an assertion the service refuses to start rather than fail on its
 // first read of the forge.
 func TestNoAssertionFailsConfiguration(t *testing.T) {
-	t.Setenv("HANZO_SA_TOKEN", filepath.Join(t.TempDir(), "absent"))
-	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "no workload identity") {
+	t.Setenv("HANZO_IAM_ASSERTION", filepath.Join(t.TempDir(), "absent"))
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "no organization credential") {
 		t.Fatalf("loadConfig err = %v", err)
 	}
 }
