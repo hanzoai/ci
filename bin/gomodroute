@@ -6,20 +6,22 @@
 #
 # For each `github.com/<owner>/<repo> vX` in a Hanzo namespace:
 #   served by the module proxy        left alone: verified against the sumdb.
+#   tag readable ANONYMOUSLY on the Factory  fetched from git.hanzo.ai by a
+#                                     rewrite for THAT repo only, no credential.
 #   tag readable ANONYMOUSLY on GitHub  fetched direct from GitHub, no rewrite.
-#   neither                           routed to git.hanzo.ai for THAT repo only,
+#   none of these                     routed to git.hanzo.ai for THAT repo only,
 #                                     authenticated by HANZO_DEP_TOKEN as an
 #                                     http.extraheader scoped to that repo's URL.
 #                                     No token: refuse, naming the module.
 #
-# WHY NOT ONE REWRITE PER OWNER. `insteadOf` with no credential sends a fetch
-# that GitHub would have served to a host (git.hanzo.ai, forge.hanzo.ai) that
-# sits behind REQUIRE_SIGNIN_VIEW, and git answers `could not read Username`.
-# luxfi/crypto@v1.20.10 and luxfi/kms@v1.12.27 are not on the proxy and ARE
-# readable on GitHub: rewriting them to the forge turned a working anonymous
-# fetch into a failure. A rewrite exists only where it is the sole route, it
-# carries its credential, and the credential is the read-only dependency
-# identity, never the publish/deploy identity (HANZO_API_TOKEN).
+# The Factory is where the code lives and GitHub is a synced copy, so the Factory
+# is asked first.
+#
+# WHY NOT ONE REWRITE PER OWNER. `insteadOf` with no credential sends every fetch
+# of that owner to git.hanzo.ai, and for a private repo git answers `could not
+# read Username`. A rewrite is written for one repo, after the exact tag was read
+# there. One that needs a credential carries the read-only dependency identity,
+# never the publish/deploy identity (HANZO_API_TOKEN).
 #
 # The token is written to the config FILE, never to argv, a URL, or stdout.
 set -uo pipefail
@@ -37,6 +39,7 @@ export GIT_TERMINAL_PROMPT=0
 GIT=$(command -v git) || { echo "::error::gomodroute: git not found" >&2; exit 1; }
 scrub=$(mktemp -d); trap 'rm -rf "$scrub"' EXIT
 origin=${HANZO_GIT_ORIGIN:-https://github.com}
+factory=${HANZO_FACTORY_ORIGIN:-https://git.hanzo.ai}
 anon() {
   env -i PATH="$(dirname "$GIT"):/usr/bin:/bin" HOME="$scrub" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=false \
@@ -49,15 +52,20 @@ for o in $ns; do
     echo "$m $v"
   done
 done | sort -u | while read -r m v; do
-  curl -sf -o /dev/null --max-time 15 "$proxy/$m/@v/$v.info" && continue
+  # A dropped connection is not an answer; curl retries those, and never a 404.
+  curl -sf -o /dev/null --max-time 15 --retry 3 --retry-connrefused "$proxy/$m/@v/$v.info" && continue
   root=$m
-  if anon "$origin/${root#github.com/}.git" "refs/tags/$v"; then
+  path=${root#github.com/}
+  if anon "$factory/$path.git" "refs/tags/$v"; then
+    printf '[url "%s/%s"]\n\tinsteadOf = https://github.com/%s\n' "$factory" "$path" "$path" >> "$cfg"
+    echo "F $m" ; continue
+  fi
+  if anon "$origin/$path.git" "refs/tags/$v"; then
     echo "P $m" ; continue
   fi
   if [ -z "${HANZO_DEP_TOKEN:-}" ]; then
-    echo "E $m@$v is not on the module proxy and not anonymously readable on GitHub, and no dependency credential (HANZO_DEP_TOKEN, KMS GIT_DEP_CLIENT_ID/GIT_DEP_CLIENT_SECRET) is available" ; continue
+    echo "E $m@$v is not on the module proxy and not anonymously readable on the Factory or GitHub, and no dependency credential (HANZO_DEP_TOKEN, KMS GIT_DEP_CLIENT_ID/GIT_DEP_CLIENT_SECRET) is available" ; continue
   fi
-  path=${root#github.com/}
   auth=$(printf 'x-access-token:%s' "$HANZO_DEP_TOKEN" | base64 | tr -d '\n')
   printf '[url "https://git.hanzo.ai/%s"]\n\tinsteadOf = https://github.com/%s\n[http "https://git.hanzo.ai/%s"]\n\textraheader = Authorization: Basic %s\n' "$path" "$path" "$path" "$auth" >> "$cfg"
   echo "R $m"
@@ -65,6 +73,7 @@ done > "${cfg}.routes"
 
 while read -r k rest; do
   case "$k" in
+    F) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest read from the Factory (anonymous, this repo only)" >&2 ;;
     P) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest read direct from GitHub (anonymous)" >&2 ;;
     R) priv="${priv:+$priv,}$rest"; echo "gomodroute: $rest routed to git.hanzo.ai (dependency credential, this repo only)" >&2 ;;
     E) echo "::error::gomodroute: $rest" >&2; rc=1 ;;
