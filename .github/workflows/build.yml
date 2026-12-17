@@ -246,6 +246,21 @@ on:
           gates the result (see that repo's scripts/check-export.sh).
         type: string
         default: ''
+      registry:
+        description: >-
+          Canonical OCI container registry host for image builds and pushes.
+          Defaults to sovereign `oci.hanzo.ai`; unqualified `<org>/<repo>` and
+          legacy `ghcr.io/<org>/<repo>` image repos in hanzo.yml normalize onto
+          this host unless `ghcr.io` is explicitly selected.
+        type: string
+        default: oci.hanzo.ai
+      pkg-org:
+        description: >-
+          Package registry organization namespace on pkg.hanzo.ai
+          (`/v1/packages/<pkg-org>/{npm,pypi,go}`). Empty defaults to the
+          repository owner (lowercased).
+        type: string
+        default: ''
     # `secrets: inherit` passes nothing to a reusable in ANOTHER org, and a
     # caller may only name a secret the called workflow declares. Declared, so
     # a luxfi, zooai or hanzo-apps caller hands its own org's pair by name;
@@ -258,6 +273,10 @@ on:
       REGISTRY_USER:
         required: false
       REGISTRY_PASSWORD:
+        required: false
+      HANZO_OCI_TOKEN:
+        required: false
+      NPM_TOKEN:
         required: false
       HANZO_DEP_READ_TOKEN:
         required: false
@@ -311,13 +330,11 @@ jobs:
       # Empty or unevaluated reads as not authorized.
       HANZO_CI_PR: ${{ startsWith(github.event_name, 'pull_request') }}
       HANZO_CI_RELEASE: ${{ !startsWith(github.event_name, 'pull_request') && vars.HANZO_CI_RELEASE != 'false' }}
-      # corepack fetches the pnpm/yarn TARBALL ITSELF from registry.npmjs.org,
-      # and it does not read .npmrc to do it — so 317 repos that pin
-      # `packageManager` reach out to npmjs on every install no matter how
-      # carefully their registry is configured. This is the one variable that
-      # closes that hole; without it "installs go through our registry" is true
-      # of the dependencies and false of the package manager fetching them.
-      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      # corepack fetches pnpm/yarn tarballs from an npm registry root (`/<pkg>`).
+      # pkg.hanzo.ai serves the Forge package API at `/v1/packages/<org>/npm`
+      # (not an upstream npmjs proxy at `/`, which returns 404 for `/pnpm`), so
+      # default to registry.npmjs.org while allowing an org-level mirror override.
+      COREPACK_NPM_REGISTRY: ${{ vars.COREPACK_NPM_REGISTRY || 'https://registry.npmjs.org' }}
       HANZO_CI_ROLE: test
     steps: &steps
       # ONE DOCKER CONFIG PER RUNNER, not one per machine. Several runner
@@ -1086,10 +1103,10 @@ jobs:
           # Empty is harmless: nothing is exported when KMS has no such key, and
           # the login step already falls back to the kubeconfig read for repos
           # provisioned before these names existed.
-          for k in REGISTRY_USER REGISTRY_PASSWORD; do
+          for k in REGISTRY_USER REGISTRY_PASSWORD HANZO_OCI_TOKEN; do
             v=$(get "$k")
             if [ -n "$v" ]; then
-              [ "$k" = REGISTRY_PASSWORD ] && echo "::add-mask::$v"
+              case "$k" in REGISTRY_PASSWORD|HANZO_OCI_TOKEN) echo "::add-mask::$v" ;; esac
               echo "$k=$v" >> "$GITHUB_ENV"
             fi
           done
@@ -1226,8 +1243,38 @@ jobs:
             echo "::warning::no GitHub installation token for $OWNER — private repositories will not resolve"
           fi
 
+      - name: Log in to OCI registry (oci.hanzo.ai)
+        if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true' && env.HANZO_CI_TRUSTED == 'true'
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          SECRET_OCI_TOKEN: ${{ secrets.HANZO_OCI_TOKEN }}
+          SECRET_REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          SECRET_REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          reg="${REGISTRY:-oci.hanzo.ai}"
+          [ "$reg" != "ghcr.io" ] || { echo "::notice::registry is ghcr.io — skipping sovereign OCI login"; exit 0; }
+          if [ "$(yq -r '.images // [] | length' hanzo.yml 2>/dev/null || echo 0)" = "0" ]; then
+            echo "::notice::no images: in hanzo.yml — nothing pushes to $reg, no login"; exit 0
+          fi
+          ru="${REGISTRY_USER:-}"
+          [ -n "$ru" ] || ru="${SECRET_REGISTRY_USER:-token}"
+          rp=""
+          for cand in "${HANZO_OCI_TOKEN:-}" "${SECRET_OCI_TOKEN:-}" "${REGISTRY_PASSWORD:-}" "${SECRET_REGISTRY_PASSWORD:-}" "${HANZO_API_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+            [ -n "$cand" ] && { rp="$cand"; break; }
+          done
+          if [ -z "$rp" ]; then
+            echo "::error::no credential for $reg — seal REGISTRY_PASSWORD / HANZO_OCI_TOKEN in KMS or pass HANZO_OCI_TOKEN"
+            exit 1
+          fi
+          echo "::add-mask::$rp"
+          echo "$rp" | docker login "$reg" -u "$ru" --password-stdin
+
       - name: Log in to GHCR (the KMS ghcr token, else the automatic token)
         if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
+        env:
+          REGISTRY: ${{ inputs.registry }}
         # ghcr.io AUTHENTICATES A PERSONAL ACCESS TOKEN (CLASSIC) OR THE JOB'S OWN
         # GITHUB_TOKEN, AND NOTHING ELSE: GitHub Docs, "Working with the Container
         # registry" — "GitHub Packages only supports authentication using a personal
@@ -1251,6 +1298,9 @@ jobs:
         # images: pushes nothing and needs no login, so it skips the step instead of
         # failing on a missing password.
         run: |
+          if [ "${REGISTRY:-oci.hanzo.ai}" != "ghcr.io" ]; then
+            echo "::notice::canonical registry is ${REGISTRY:-oci.hanzo.ai} — skipping legacy GHCR login"; exit 0
+          fi
           if [ "$(yq -r '.images // [] | length' hanzo.yml 2>/dev/null || echo 0)" = "0" ]; then
             echo "::notice::no images: in hanzo.yml — nothing pushes to GHCR, no login"; exit 0
           fi
@@ -1296,6 +1346,7 @@ jobs:
       - name: GHCR push credential (KMS write:packages token)
         if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' && steps.plan.outputs.images != '0') && env.HANZO_CI_RELEASE == 'true'
         env:
+          REGISTRY: ${{ inputs.registry }}
           KUBECONFIG: ${{ steps.kms.outputs.kubeconfig }}
         # The per-job GITHUB_TOKEN can only push a
         # package LINKED to this repo, so they 403 on a package created/linked
@@ -1306,6 +1357,7 @@ jobs:
         # (public forks with no KMS keep their repo-linked GITHUB_TOKEN push).
         run: |
           set -uo pipefail
+          [ "${REGISTRY:-oci.hanzo.ai}" = "ghcr.io" ] || { echo "::notice::canonical registry is ${REGISTRY:-oci.hanzo.ai} — skipping legacy GHCR upgrade"; exit 0; }
           [ -z "${KUBECONFIG:-}" ] && { echo "::notice::no kubeconfig — keeping the earlier GHCR login"; exit 0; }
           command -v kubectl >/dev/null 2>&1 || {
             KVER=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
@@ -1336,6 +1388,9 @@ jobs:
         # exactly as before. vendor/ and node_modules/ are excluded because a
         # dependency's go.mod is not this repo's toolchain.
         id: gomod
+        env:
+          PKG_ORG_IN: ${{ inputs.pkg-org }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           if [ -f go.mod ]; then
@@ -1349,7 +1404,18 @@ jobs:
             f=""
           fi
           echo "file=${f}" >> "$GITHUB_OUTPUT"
-          [ -n "${f}" ] && echo "go module: ${f}" || echo "no go module — Go gates will not be provisioned"
+          if [ -n "${f}" ]; then
+            echo "go module: ${f}"
+            pkg_org="${PKG_ORG_IN:-$(yq -r '.pkg.org // ""' hanzo.yml 2>/dev/null || true)}"
+            [ -n "$pkg_org" ] || pkg_org=$(printf '%s' "${OWNER:-hanzoai}" | tr '[:upper:]' '[:lower:]')
+            # Sovereign Go module proxy first, then proxy.golang.org, then direct.
+            # Pipe separator (`|`) falls through on 404/401/5xx; bin/gocache
+            # prepends its local cache ahead of this value.
+            echo "GOPROXY=https://pkg.hanzo.ai/v1/packages/${pkg_org}/go|https://proxy.golang.org|direct" >> "$GITHUB_ENV"
+            echo "GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*" >> "$GITHUB_ENV"
+          else
+            echo "no go module — Go gates will not be provisioned"
+          fi
 
       - name: Provision Go toolchain (go test gates on bare runners)
         # hanzo.yml `test:` gates (e.g. `go vet ./...`, `go test ...`) run
@@ -1947,6 +2013,7 @@ jobs:
         env:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://api.hanzo.ai' }}
           OWNER: ${{ github.repository_owner }}
+          PKG_ORG_IN: ${{ inputs.pkg-org }}
           GOMOD: ${{ steps.gomod.outputs.file }}
           HANZO_DEP_READ_TOKEN: ${{ secrets.HANZO_DEP_READ_TOKEN }}
         run: |
@@ -1957,43 +2024,43 @@ jobs:
             seen="$seen $o"
           done
 
+          # Collect all non-vendor go.mod files so nested Go modules with flagged
+          # (github.com/luxfi/*) or private dependencies are routed consistently.
+          gomods=$(find . -name go.mod -not -path './vendor/*' -not -path '*/node_modules/*' 2>/dev/null | sed 's|^\./||' | sort -u || true)
+          [ -n "$gomods" ] || gomods="${GOMOD:-}"
+
           # Scoped read-only dependency auth via bin/dep-git-auth: uses 0600 per-job
           # extraHeader entries, separates read-only dependency tokens from publish/deploy
           # credentials, sets GIT_TERMINAL_PROMPT=0, and never emits unauthenticated insteadOf.
-          SEEN="$seen" bash "$CI_HOME/bin/dep-git-auth"
+          SEEN="$seen" GOMODS="$gomods" bash "$CI_HOME/bin/dep-git-auth"
 
-          # WHERE to get a module and whether to BELIEVE it are different questions,
-          # and the rewrite above only answers the first. Go fetches our bytes from
-          # Hanzo Git, then verifies them against sum.golang.org — which never heard
-          # of a module that was never published to the proxy, and answers 404. The
-          # fetch succeeds and the build dies a step later saying only that a package
-          # could not be placed. Measured: `go mod download
-          # github.com/hanzoai/plans@v1.4.14` exits 1 on "verifying go.mod: reading
-          # https://sum.golang.org/lookup/...", and 0 with GOPRIVATE naming it.
-          #
-          # It hid behind the module cache. A runner that already verified a module
-          # never asks again, so one commit passed on a warm runner and failed on a
-          # cold one, which reads as flake rather than as a missing setting.
-          #
-          # The blanket answer is wrong, and the step above says why: nearly all of
-          # our modules ARE public, and the sumdb pins immutable hashes precisely so
-          # a force-moved tag cannot change bytes under a build. GOPRIVATE over a
-          # whole namespace gives that up for every one of them. So ask the proxy
-          # which it actually serves and name only the rest — 83 of cloud's 88 are
-          # public, and the 5 that are not are exactly the ones that could not be
-          # placed.
-          if [ -n "${GOMOD:-}" ] && [ -f "$GOMOD" ] && [ -n "${seen:-}" ]; then
+          pkg_org="${PKG_ORG_IN:-$(yq -r '.pkg.org // ""' hanzo.yml 2>/dev/null || true)}"
+          [ -n "$pkg_org" ] || pkg_org=$(printf '%s' "${OWNER:-hanzoai}" | tr '[:upper:]' '[:lower:]')
+          pkg_go="https://pkg.hanzo.ai/v1/packages/${pkg_org}/go"
+
+          if [ -n "$gomods" ] && [ -n "${seen:-}" ]; then
             priv=""
-            for ns in $seen; do
-              for mv in $(grep -oE "github[.]com/${ns}/[A-Za-z0-9._/-]+ v[0-9][^ ]*" "$GOMOD" | tr ' ' '@' | sort -u); do
-                m="${mv%@*}"; v="${mv##*@}"
-                code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://proxy.golang.org/${m}/@v/${v}.info" || echo 000)
-                [ "$code" = 200 ] || priv="${priv:+$priv,}${m}"
+            nosum="github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*"
+            while IFS= read -r gm; do
+              [ -n "$gm" ] && [ -f "$gm" ] || continue
+              for ns in $seen; do
+                for mv in $(grep -oE "github[.]com/${ns}/[A-Za-z0-9._/-]+ v[0-9][^ ]*" "$gm" | tr ' ' '@' | sort -u); do
+                  m="${mv%@*}"; v="${mv##*@}"
+                  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://proxy.golang.org/${m}/@v/${v}.info" || echo 000)
+                  if [ "$code" = 200 ]; then continue; fi
+                  pcode=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${pkg_go}/${m}/@v/${v}.info" || echo 000)
+                  if [ "$pcode" = 200 ]; then
+                    case ",$nosum," in *",$m,"*) ;; *) nosum="${nosum},${m}" ;; esac
+                  else
+                    case ",$priv," in *",$m,"*) ;; *) priv="${priv:+$priv,}${m}" ;; esac
+                  fi
+                done
               done
-            done
+            done <<< "$gomods"
+            echo "GONOSUMDB=$nosum" >> "$GITHUB_ENV"
             if [ -n "$priv" ]; then
               echo "GOPRIVATE=$priv" >> "$GITHUB_ENV"
-              echo "not on the public proxy, so fetched direct and unverified: $priv"
+              echo "not on proxy.golang.org or pkg.hanzo.ai, so fetched direct and unverified: $priv"
             fi
           fi
           echo "runner git authenticated for private Go modules"
@@ -2424,11 +2491,12 @@ jobs:
           # failed every delegated build on the AWS cluster before the door saw
           # it. RUNNER_URL still overrides for a runner somewhere else.
           RUNNER_URL: ${{ vars.RUNNER_URL || 'https://api.hanzo.ai/v1/build' }}
+          REGISTRY: ${{ inputs.registry }}
+          SECRET_OCI_TOKEN: ${{ secrets.HANZO_OCI_TOKEN }}
           # The version tag is WRITTEN by this job, onto the manifest the door
           # pushed, so this lane needs the registry credential the buildx lane's
           # login steps hold — and the registry read bin/imgver takes its
-          # published floor from. Same ladder, same precedence: the KMS ghcr token
-          # (GHCR_TOKEN, arrives via GITHUB_ENV), the automatic token.
+          # published floor from.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WAIT: ${{ inputs.wait }}
         run: |
@@ -2534,6 +2602,12 @@ jobs:
           # whose exit nobody reads.
           while read -r img; do
             name=$(echo "$img"|jq -r .name); repo=$(echo "$img"|jq -r .repo)
+            reg="${REGISTRY:-oci.hanzo.ai}"
+            case "$repo" in
+              ghcr.io/*) [ "$reg" = "ghcr.io" ] || repo="${reg}/${repo#ghcr.io/}" ;;
+              *.*/*|localhost*/*) ;;
+              *) repo="${reg}/${repo}" ;;
+            esac
             ctx=$(echo "$img"|jq -r '.context // "."')
             df=$(echo "$img"|jq -r '.dockerfile // ((.context // ".")+"/Dockerfile")'); df="${df#./}"
             sfx=$(echo "$img"|jq -r '."tag-suffix" // ""')
@@ -2595,7 +2669,7 @@ jobs:
               # one; both are optional, and imgver falls back to the manifest.
               iv=$(echo "$img"|jq -r '.version // ""')
               [ -z "$iv" ] && iv=$(yq -r '.version // ""' hanzo.yml)
-              ver=$(IMGVER_VERSION="$iv" "$CI_HOME/bin/imgver" "$repo" "$ctx")
+              ver=$(HANZO_OCI_TOKEN="${HANZO_OCI_TOKEN:-${SECRET_OCI_TOKEN:-}}" IMGVER_VERSION="$iv" "$CI_HOME/bin/imgver" "$repo" "$ctx")
             fi
             refs=$("$CI_HOME/bin/imgtags" "$repo" "$ver" "$SHORT" "$plat" "$sfx")
             # The door takes ONE image ref and pushes ONE manifest, so it is
@@ -2727,11 +2801,24 @@ jobs:
                   export PATH="$HOME/.local/bin:$PATH"
                 }
                 for host in $(awk '{print $2}' "$TMP/alias.txt" | cut -d/ -f1 | sort -u); do
+                  ru="${REGISTRY_USER:-token}"
+                  rp=""
                   case "$host" in
-                    ghcr.io) ru=token; rp="${GHCR_TOKEN:-${GITHUB_TOKEN:-}}" ;;
-                    *)       ru="${REGISTRY_USER:-}"; rp="${REGISTRY_PASSWORD:-}" ;;
+                    ghcr.io)
+                      ru=token
+                      for cand in "${GHCR_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+                        [ -n "$cand" ] && { rp="$cand"; break; }
+                      done ;;
+                    oci.hanzo.ai)
+                      for cand in "${HANZO_OCI_TOKEN:-}" "${SECRET_OCI_TOKEN:-}" "${REGISTRY_PASSWORD:-}" "${HANZO_API_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+                        [ -n "$cand" ] && { rp="$cand"; break; }
+                      done ;;
+                    *)
+                      for cand in "${REGISTRY_PASSWORD:-}" "${HANZO_OCI_TOKEN:-}" "${SECRET_OCI_TOKEN:-}"; do
+                        [ -n "$cand" ] && { rp="$cand"; break; }
+                      done ;;
                   esac
-                  [ -n "$rp" ] || refuse "no credential for $host, so the version tag cannot be written and this build would publish nothing the fleet can pin. GHCR reads the KMS ghcr token (GITHUB_TOKEN under kms.path) or the automatic token; any other host reads the KMS registry credential."
+                  [ -n "$rp" ] || refuse "no credential for $host, so the version tag cannot be written and this build would publish nothing the fleet can pin. oci.hanzo.ai reads HANZO_OCI_TOKEN / REGISTRY_PASSWORD / HANZO_API_TOKEN; GHCR reads the KMS ghcr token or automatic token."
                   echo "$rp" | crane auth login "$host" -u "$ru" --password-stdin
                 done
                 need_crane=1
@@ -2777,6 +2864,9 @@ jobs:
         # Nothing here needs the toolchains above it and Deploy still follows it,
         # so the ordering costs nothing and a red gate produces no image at all.
         if: env.HANZO_CI_ROLE == 'publish' && (inputs.mode != 'delegate' || env.HANZO_CI_PR == 'true')
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          SECRET_OCI_TOKEN: ${{ secrets.HANZO_OCI_TOKEN }}
         run: |
           set -euo pipefail
           # Test-only callers (hanzo.yml without `images:` — e.g. a repo whose
@@ -2823,6 +2913,12 @@ jobs:
           yq -o=json -I=0 '.images' hanzo.yml | jq -c '.[]' | while read -r img; do
             name=$(echo "$img"|jq -r .name); ctx=$(echo "$img"|jq -r .context)
             df=$(echo "$img"|jq -r '.dockerfile // (.context+"/Dockerfile")'); repo=$(echo "$img"|jq -r .repo)
+            reg="${REGISTRY:-oci.hanzo.ai}"
+            case "$repo" in
+              ghcr.io/*) [ "$reg" = "ghcr.io" ] || repo="${reg}/${repo#ghcr.io/}" ;;
+              *.*/*|localhost*/*) ;;
+              *) repo="${reg}/${repo}" ;;
+            esac
             # tag-suffix is OPTIONAL (most repos ship a single variant). When set
             # (e.g. "ce"/"ee") it qualifies every tag; when absent the tags are
             # clean (no trailing dash). Build + deploy must agree on this shape.
@@ -2914,7 +3010,7 @@ jobs:
               # one; both are optional, and imgver falls back to the manifest.
               iv=$(echo "$img"|jq -r '.version // ""')
               [ -z "$iv" ] && iv=$(yq -r '.version // ""' hanzo.yml)
-              ver=$(IMGVER_VERSION="$iv" "$CI_HOME/bin/imgver" "$repo" "$ctx")
+              ver=$(HANZO_OCI_TOKEN="${HANZO_OCI_TOKEN:-${SECRET_OCI_TOKEN:-}}" IMGVER_VERSION="$iv" "$CI_HOME/bin/imgver" "$repo" "$ctx")
             fi
             # NO `latest`. Every build published it, branch and release alike,
             # against a fleet rule that says a deployable tag is a semver or a
@@ -3551,10 +3647,14 @@ jobs:
         # scope-miss on one is carried by the other. ONE pair for the estate: an
         # index account is a fact about the account, not about a repository, so it
         # is read from one name here rather than resealed per repo.
-        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag') && env.HANZO_CI_RELEASE == 'true'
+        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag') && env.HANZO_CI_RELEASE == 'true' && env.HANZO_CI_TRUSTED == 'true'
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
           KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
+          SECRET_OCI_TOKEN: ${{ secrets.HANZO_OCI_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PKG_ORG_IN: ${{ inputs.pkg-org }}
+          OWNER: ${{ github.repository_owner }}
           TWINE_USERNAME: __token__
         run: |
           set -euo pipefail
@@ -3582,9 +3682,19 @@ jobs:
           [ "${#dirs[@]}" -gt 0 ] || {
             echo "::error::tag $TAG selects nothing. It names '${WANT:-<every project>}', and pypi: resolves to:${known:- <no directory matched a glob>}"; exit 1; }
 
+          # Sovereign Hanzo package registry target: https://pkg.hanzo.ai/v1/packages/<org>/pypi
+          PKG_ORG="${PKG_ORG_IN:-$(yq -r '.pkg.org // ""' hanzo.yml 2>/dev/null || true)}"
+          [ -n "$PKG_ORG" ] || PKG_ORG=$(printf '%s' "${OWNER:-hanzoai}" | tr '[:upper:]' '[:lower:]')
+          PKG_PYPI_URL="https://pkg.hanzo.ai/v1/packages/${PKG_ORG}/pypi"
+          PKG_TOKEN=""
+          for cand in "${HANZO_OCI_TOKEN:-}" "${SECRET_OCI_TOKEN:-}" "${PACKAGE_TOKEN:-}" "${HANZO_API_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+            [ -n "$cand" ] && { PKG_TOKEN="$cand"; break; }
+          done
+          if [ -n "$PKG_TOKEN" ]; then echo "::add-mask::$PKG_TOKEN"; fi
+
           # bin/kms is the one way anything here reads a secret, and it exits
           # non-zero on an absent one — which for the fallback token is an ordinary
-          # state rather than a failure. Both empty is the failure, and it is named.
+          # state rather than a failure.
           K="$CI_HOME/bin/kms"
           PRIMARY=$(bash "$K" python-sdk-publish/PYPI_TOKEN prod || true)
           FALLBACK=$(bash "$K" python-sdk-publish/HANZO_AI_PYPI_TOKEN prod || true)
@@ -3596,8 +3706,8 @@ jobs:
           done
           if [ -n "$PRIMARY" ]; then echo "::add-mask::$PRIMARY"; fi
           if [ -n "$FALLBACK" ]; then echo "::add-mask::$FALLBACK"; fi
-          [ -n "$PRIMARY$FALLBACK" ] || {
-            echo "::error::KMS holds no index token at python-sdk-publish — seal PYPI_TOKEN (and HANZO_AI_PYPI_TOKEN) there, not as an Actions secret."; exit 1; }
+          [ -n "$PKG_TOKEN$PRIMARY$FALLBACK" ] || {
+            echo "::error::no PyPI publish credential: provide HANZO_OCI_TOKEN/PACKAGE_TOKEN for pkg.hanzo.ai or seal PYPI_TOKEN at python-sdk-publish in KMS."; exit 1; }
 
           # uv, because the python gate already provisioned it and it carries its
           # own interpreter — so nothing here turns on what the runner image ships.
@@ -3670,11 +3780,124 @@ jobs:
 
             if ! alone "$n" "$d/dist/"*.whl; then rc=1; echo "::endgroup::"; continue; fi
 
+            # 1. Sovereign Hanzo package registry (pkg.hanzo.ai)
+            if [ -n "$PKG_TOKEN" ]; then
+              if ! TWINE_USERNAME="${REGISTRY_USER:-x-access-token}" TWINE_PASSWORD="$PKG_TOKEN" \
+                   py python -m twine upload --non-interactive --skip-existing \
+                     --repository-url "$PKG_PYPI_URL" "$d/dist"/*; then
+                echo "::error::$n failed to publish to $PKG_PYPI_URL"
+                rc=1
+              fi
+            fi
+
+            # 2. Public PyPI mirror (when KMS PyPI tokens are present)
             # --skip-existing keeps a re-run idempotent: a version already on the
             # index is a no-op rather than a 400 that reds a release which worked.
-            if   [ -n "$PRIMARY"  ] && TWINE_PASSWORD="$PRIMARY"  py python -m twine upload --skip-existing "$d/dist"/*; then :
-            elif [ -n "$FALLBACK" ] && TWINE_PASSWORD="$FALLBACK" py python -m twine upload --skip-existing "$d/dist"/*; then :
-            else rc=1; fi
+            if [ -n "$PRIMARY$FALLBACK" ]; then
+              if   [ -n "$PRIMARY"  ] && TWINE_USERNAME=__token__ TWINE_PASSWORD="$PRIMARY"  py python -m twine upload --non-interactive --skip-existing "$d/dist"/*; then :
+              elif [ -n "$FALLBACK" ] && TWINE_USERNAME=__token__ TWINE_PASSWORD="$FALLBACK" py python -m twine upload --non-interactive --skip-existing "$d/dist"/*; then :
+              else rc=1; fi
+            fi
+            echo "::endgroup::"
+          done
+          exit $rc
+
+      - name: Publish to npm (per hanzo.yml)
+        # THE NPM INDEX LANE. Dual-publishes declared `npm:` packages on tag
+        # releases to the sovereign Hanzo Package Registry
+        # (`https://pkg.hanzo.ai/v1/packages/<org>/npm/`) and, when an npmjs.org
+        # token is sealed in KMS or passed via secret, to the public npmjs.org
+        # mirror alongside it.
+        if: env.HANZO_CI_ROLE == 'publish' && (github.ref_type == 'tag') && env.HANZO_CI_RELEASE == 'true' && env.HANZO_CI_TRUSTED == 'true'
+        env:
+          KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
+          KMS_CLIENT_SECRET: ${{ secrets.KMS_CLIENT_SECRET }}
+          SECRET_OCI_TOKEN: ${{ secrets.HANZO_OCI_TOKEN }}
+          SECRET_NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PKG_ORG_IN: ${{ inputs.pkg-org }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          [ "$(yq -r '.npm // [] | length' hanzo.yml 2>/dev/null || echo 0)" != 0 ] || {
+            echo "::notice::no npm: in hanzo.yml — nothing to publish"; exit 0; }
+
+          TAG="${{ github.ref_name }}"
+          case "$TAG" in
+            v[0-9]*) WANT= ;;
+            *)       WANT=$(printf '%s' "$TAG" | sed -E 's/[-@]v?[0-9][0-9.]*.*$//') ;;
+          esac
+
+          dirs=(); names=(); versions=(); known=
+          for d in $(yq -r '.npm[]' hanzo.yml); do
+            [ -f "$d/package.json" ] || continue
+            priv=$(jq -r '.private // false' "$d/package.json" 2>/dev/null || echo false)
+            [ "$priv" != "true" ] || continue
+            n=$(jq -r '.name // ""' "$d/package.json" 2>/dev/null || true)
+            v=$(jq -r '.version // ""' "$d/package.json" 2>/dev/null || true)
+            [ -n "$n" ] && [ -n "$v" ] || { echo "::warning::$d/package.json lacks name or version — skipped"; continue; }
+            known="$known $n"
+            base="${n##*/}"
+            if [ -z "$WANT" ] || [ "$n" = "$WANT" ] || [ "$base" = "$WANT" ]; then
+              dirs+=("$d"); names+=("$n"); versions+=("$v")
+            fi
+          done
+          [ "${#dirs[@]}" -gt 0 ] || {
+            echo "::error::tag $TAG selects nothing. It names '${WANT:-<every package>}', and npm: resolves to:${known:- <no directory matched a glob>}"; exit 1; }
+
+          PKG_ORG="${PKG_ORG_IN:-$(yq -r '.pkg.org // ""' hanzo.yml 2>/dev/null || true)}"
+          [ -n "$PKG_ORG" ] || PKG_ORG=$(printf '%s' "${OWNER:-hanzoai}" | tr '[:upper:]' '[:lower:]')
+          PKG_NPM_URL="https://pkg.hanzo.ai/v1/packages/${PKG_ORG}/npm/"
+          PKG_TOKEN=""
+          for cand in "${HANZO_OCI_TOKEN:-}" "${SECRET_OCI_TOKEN:-}" "${PACKAGE_TOKEN:-}" "${HANZO_API_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+            [ -n "$cand" ] && { PKG_TOKEN="$cand"; break; }
+          done
+          if [ -n "$PKG_TOKEN" ]; then echo "::add-mask::$PKG_TOKEN"; fi
+
+          K="$CI_HOME/bin/kms"
+          PUB_NPM_TOKEN="${SECRET_NPM_TOKEN:-}"
+          if [ -z "$PUB_NPM_TOKEN" ]; then
+            PUB_NPM_TOKEN=$(bash "$K" npm-publish/NPM_TOKEN prod || bash "$K" deploy/NPM_TOKEN prod || true)
+          fi
+          case "$PUB_NPM_TOKEN" in *$'\n'*|::*) echo "::error::bin/kms printed more than the token; refusing it unprinted"; exit 1 ;; esac
+          if [ -n "$PUB_NPM_TOKEN" ]; then echo "::add-mask::$PUB_NPM_TOKEN"; fi
+          [ -n "$PKG_TOKEN$PUB_NPM_TOKEN" ] || {
+            echo "::error::no npm publish credential: provide HANZO_OCI_TOKEN/PACKAGE_TOKEN for pkg.hanzo.ai or seal NPM_TOKEN in KMS."; exit 1; }
+
+          rc_pkg=$(mktemp); rc_pub=$(mktemp)
+          chmod 600 "$rc_pkg" "$rc_pub"
+          trap 'rm -f "$rc_pkg" "$rc_pub"' EXIT
+          if [ -n "$PKG_TOKEN" ]; then
+            printf 'registry=%s\n//pkg.hanzo.ai/v1/packages/%s/npm/:_authToken=%s\nalways-auth=true\n' \
+              "$PKG_NPM_URL" "$PKG_ORG" "$PKG_TOKEN" > "$rc_pkg"
+          fi
+          if [ -n "$PUB_NPM_TOKEN" ]; then
+            printf 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=%s\n' \
+              "$PUB_NPM_TOKEN" > "$rc_pub"
+          fi
+
+          rc=0
+          for i in "${!dirs[@]}"; do
+            d="${dirs[$i]}"; n="${names[$i]}"; v="${versions[$i]}"
+            echo "::group::$n@$v ($d)"
+            # 1. Sovereign Hanzo package registry (pkg.hanzo.ai)
+            if [ -n "$PKG_TOKEN" ]; then
+              if npm --userconfig "$rc_pkg" view "${n}@${v}" version --registry "$PKG_NPM_URL" >/dev/null 2>&1; then
+                echo "already published on $PKG_NPM_URL: ${n}@${v}"
+              elif ! (cd "$d" && npm publish --userconfig "$rc_pkg" --registry "$PKG_NPM_URL"); then
+                echo "::error::${n}@${v} failed to publish to $PKG_NPM_URL"
+                rc=1
+              fi
+            fi
+            # 2. Public npmjs.org mirror (when NPM_TOKEN is present)
+            if [ -n "$PUB_NPM_TOKEN" ]; then
+              if npm --userconfig "$rc_pub" view "${n}@${v}" version --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+                echo "already published on registry.npmjs.org: ${n}@${v}"
+              elif ! (cd "$d" && npm publish --userconfig "$rc_pub" --registry https://registry.npmjs.org/ --access public); then
+                echo "::error::${n}@${v} failed to publish to registry.npmjs.org"
+                rc=1
+              fi
+            fi
             echo "::endgroup::"
           done
           exit $rc
@@ -3886,7 +4109,7 @@ jobs:
       shipped: ${{ steps.site.outputs.shipped }}
       released: ${{ steps.site.outputs.released }}
     env:
-      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      COREPACK_NPM_REGISTRY: ${{ vars.COREPACK_NPM_REGISTRY || 'https://registry.npmjs.org' }}
       HANZO_CI_ROLE: test
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
       # A pull request (fork or not) is a candidate: it is built, tested and
@@ -3912,7 +4135,7 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch) }}
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || fromJson(inputs.advisory-runners) }}
     env:
-      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      COREPACK_NPM_REGISTRY: ${{ vars.COREPACK_NPM_REGISTRY || 'https://registry.npmjs.org' }}
       HANZO_CI_ROLE: test
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
       # A pull request (fork or not) is a candidate: it is built, tested and
@@ -3975,7 +4198,7 @@ jobs:
     outputs:
       released: ${{ steps.site.outputs.released }}
     env:
-      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      COREPACK_NPM_REGISTRY: ${{ vars.COREPACK_NPM_REGISTRY || 'https://registry.npmjs.org' }}
       HANZO_CI_ROLE: publish
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
       # A pull request (fork or not) is a candidate: it is built, tested and
@@ -4000,7 +4223,7 @@ jobs:
     if: always() && (needs.test-amd64.outputs.released != '' || needs.cicd.outputs.released != '') && !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ${{ (startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) && 'ephemeral-linux-amd64' || 'linux-amd64' }}
     env:
-      COREPACK_NPM_REGISTRY: https://pkg.hanzo.ai
+      COREPACK_NPM_REGISTRY: ${{ vars.COREPACK_NPM_REGISTRY || 'https://registry.npmjs.org' }}
       HANZO_CI_ROLE: verify
       HANZO_CI_TRUSTED: ${{ !(startsWith(github.event_name, 'pull_request') && github.event.pull_request.head.repo.full_name != github.repository) }}
       # A pull request (fork or not) is a candidate: it is built, tested and

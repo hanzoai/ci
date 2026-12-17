@@ -9,7 +9,7 @@ images:
   - name: ci
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/ci
+    repo: oci.hanzo.ai/hanzoai/ci
     # Both architectures, one manifest list. The deployment carries no
     # nodeSelector, so the kubelet resolves whichever child matches the node it
     # lands on; a single-arch image answers `no match for platform in manifest`
@@ -24,7 +24,7 @@ images:
   - name: git-runner
     context: runner
     dockerfile: runner/Dockerfile
-    repo: ghcr.io/hanzoai/git-runner
+    repo: oci.hanzo.ai/hanzoai/git-runner
     # A runner Job is pinned to the architecture its labels name, so an index
     # missing either half strands every job of that architecture at `exec
     # format error` before it registers.
@@ -233,11 +233,13 @@ test:
     run: |
       set -e
       f=.github/workflows/build.yml
-      for s in 'Log in to GHCR (the KMS ghcr token, else the automatic token)' \
+      for s in 'Log in to OCI registry (oci.hanzo.ai)' \
+               'Log in to GHCR (the KMS ghcr token, else the automatic token)' \
                'GHCR push credential (KMS write:packages token)' \
                'Delegate build to the runner (mode=delegate)' \
                'Client — commit the projection and cut the patch' \
                'Publish to PyPI (per hanzo.yml)' \
+               'Publish to npm (per hanzo.yml)' \
                'Publish site (per hanzo.yml)'; do
         grep -F "      - name: $s" -A200 "$f" | grep -m1 '^        if: ' | grep -qF "env.HANZO_CI_RELEASE == 'true'" || {
           echo "::error::step '$s' does not require HANZO_CI_RELEASE — a pull request could publish through it"; exit 1; }
@@ -388,6 +390,7 @@ test:
                'Build & push images (per hanzo.yml)' \
                'Build & publish binaries (per hanzo.yml)' \
                'Publish to PyPI (per hanzo.yml)' \
+               'Publish to npm (per hanzo.yml)' \
                'Publish site (per hanzo.yml)'; do
         l=$(at "$s")
         [ "$k" -lt "$l" ] || { echo "::error::Kind (per hanzo.yml) (line $k) runs after '$s' (line $l) — a manifest this pipeline cannot serve would reach it"; exit 1; }

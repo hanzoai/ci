@@ -108,6 +108,8 @@ jobs:
           SOAK_FAIL_FAST: ${{ inputs.fail_fast }}
           SOAK_RECEIPT: ${{ inputs.receipt }}
           SOAK_MD: ${{ inputs.markdown }}
+          GOPROXY: https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct
+          GONOSUMDB: github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*
           GOWORK: 'off'
         run: |
           set -euo pipefail

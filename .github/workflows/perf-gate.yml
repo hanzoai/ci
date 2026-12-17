@@ -112,6 +112,8 @@ jobs:
           PERFGATE_REQUIRE_PROFILES: ${{ inputs.require_profiles }}
           OCI_REFS: ${{ inputs.oci_refs }}
           OCI_PLATFORMS: ${{ inputs.oci_platforms }}
+          GOPROXY: https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct
+          GONOSUMDB: github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*
           GOWORK: 'off'
         run: |
           set -euo pipefail
