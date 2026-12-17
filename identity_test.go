@@ -83,7 +83,7 @@ func TestARefusedExchangeIsNamedAndQuotesNothing(t *testing.T) {
 // first read of the forge.
 func TestNoAssertionFailsConfiguration(t *testing.T) {
 	t.Setenv("HANZO_IAM_ASSERTION", filepath.Join(t.TempDir(), "absent"))
-	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "no organization credential") {
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "no credential mounted") {
 		t.Fatalf("loadConfig err = %v", err)
 	}
 }

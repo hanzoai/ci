@@ -17,12 +17,14 @@ import (
 // identity.go is how this service reads Hanzo Git for the organization it watches.
 //
 // The forge accepts only a person's Hanzo IAM token, never an application's own, so this
-// service holds no account of its own. What it holds is a credential the owner of the
-// organization it watches minted through IAM for that organization (read:repository, a
-// file mounted from KMS): IAM exchanges it (RFC 7523) for a bearer that lasts about an
+// service holds no account of its own. What it holds is a person's token: the owner of the
+// organization it watches minted it through IAM, as themselves, to be held for that
+// organization, with the least scope the board needs (read:repository and nothing else, a
+// file mounted from KMS). IAM exchanges it (RFC 7523) for a bearer that lasts about an
 // hour. The bearer is kept in memory, renewed shortly before it ends, and never written
-// anywhere. What it reads is that organization's, and what it used is billed to it. With
-// no credential mounted the service starts closed.
+// anywhere. What it reads is that organization's, what it used is billed to it, and it is
+// that person's token: when they leave the organization it stops. With no credential
+// mounted the service starts closed.
 
 const (
 	bearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -37,7 +39,7 @@ const (
 	renewBefore = 5 * time.Minute
 )
 
-// credentialFile is where the organization's owner's credential is mounted, and
+// credentialFile is where the credential its owner minted is mounted, and
 // issuerURL is the IAM that exchanges it.
 func credentialFile() string {
 	return env("HANZO_IAM_ASSERTION", "/var/run/secrets/hanzo/iam/credential")
@@ -65,7 +67,7 @@ func newIdentity() *identity {
 // without one fails closed at start instead of at the first read.
 func (i *identity) mounted() error {
 	if _, err := os.Stat(i.file); err != nil {
-		return fmt.Errorf("no organization credential mounted at %s", i.file)
+		return fmt.Errorf("no credential mounted at %s", i.file)
 	}
 	return nil
 }
@@ -79,7 +81,7 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	}
 	assertion, err := os.ReadFile(i.file)
 	if err != nil {
-		return "", fmt.Errorf("read the organization credential: %w", err)
+		return "", fmt.Errorf("read the credential: %w", err)
 	}
 	form := url.Values{"grant_type": {bearerGrant}, "assertion": {strings.TrimSpace(string(assertion))}, "resource": {forgeResource}, "scope": {forgeScope}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.issuer+"/v1/iam/oauth/token", strings.NewReader(form.Encode()))

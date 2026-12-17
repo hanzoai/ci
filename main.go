@@ -370,7 +370,7 @@ type gitSource struct {
 	located map[string]place
 }
 
-// authorize signs a request with the organization's own credential.
+// authorize signs a request with the bearer exchanged from the credential its owner minted.
 func (g *gitSource) authorize(ctx context.Context, req *http.Request) error {
 	bearer, err := g.who.token(ctx)
 	if err != nil {
