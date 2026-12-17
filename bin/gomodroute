@@ -28,8 +28,7 @@ set -uo pipefail
 gomod=${1:?usage: gomodroute <go.mod> <gitconfig-out>}
 cfg=${2:?usage: gomodroute <go.mod> <gitconfig-out>}
 ns=${HANZO_NS:-hanzoai hanzo-inc hanzo-ds hanzokv hanzos3 luxfi luxwallet zap-proto zooai}
-proxy=${GOPROXY:-https://proxy.golang.org}; proxy=${proxy%%[,|]*}
-case "$proxy" in direct|off|'') proxy=https://proxy.golang.org ;; esac
+goproxy=${GOPROXY:-https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct}
 export GIT_TERMINAL_PROMPT=0
 
 # "Anonymously readable" must mean readable by a stranger. A developer machine or
@@ -46,28 +45,76 @@ anon() {
     "$GIT" -c credential.helper= ls-remote --exit-code "$1" "$2" >/dev/null 2>&1
 }
 
+# Check EVERY http(s)/file proxy in GOPROXY (comma or pipe separated), skipping
+# `direct` and `off`. Taking only the first entry breaks whenever gocache or
+# pkg.hanzo.ai sits ahead of proxy.golang.org.
+proxy_has() {
+  local mod=$1 ver=$2 p
+  local list
+  list=$(printf '%s' "$goproxy" | tr ',|' '\n\n')
+  while IFS= read -r p; do
+    p=${p%/}
+    case "$p" in
+      ''|direct|off) continue ;;
+      file://*|http://*|https://*)
+        curl -sf -o /dev/null --max-time 15 --retry 2 --retry-connrefused "$p/$mod/@v/$ver.info" && return 0
+        ;;
+    esac
+  done <<< "$list"
+  return 1
+}
+
+# Probe whether a repo URL serves the required version anonymously:
+# - Pseudo-versions (`-YYYYMMDDHHMMSS-<12hex>`) have no git tag, so HEAD
+#   readability proves anonymous access.
+# - `+incompatible` drops the suffix for the git tag name.
+# - Submodule paths (`owner/repo/sub`) check both `sub/<tag>` and `<tag>`.
+anon_ref() {
+  local repo_url=$1 ver=$2 sub=$3 tag
+  tag=${ver%+incompatible}
+  if [[ "$tag" =~ -[0-9]{14}-[0-9a-f]{12}$ ]]; then
+    anon "$repo_url" "HEAD"
+    return $?
+  fi
+  if [ -n "$sub" ]; then
+    anon "$repo_url" "refs/tags/$sub/$tag" && return 0
+  fi
+  anon "$repo_url" "refs/tags/$tag"
+}
+
 priv=""; rc=0
 for o in $ns; do
-  grep -oE "github[.]com/${o}/[A-Za-z0-9._-]+ v[0-9][^ ]*" "$gomod" | sort -u | while read -r m v; do
+  grep -oE "github[.]com/${o}/[A-Za-z0-9._/-]+ v[0-9][^ ]*" "$gomod" | sort -u | while read -r m v; do
     echo "$m $v"
   done
 done | sort -u | while read -r m v; do
-  # A dropped connection is not an answer; curl retries those, and never a 404.
-  curl -sf -o /dev/null --max-time 15 --retry 3 --retry-connrefused "$proxy/$m/@v/$v.info" && continue
-  root=$m
-  path=${root#github.com/}
-  if anon "$factory/$path.git" "refs/tags/$v"; then
-    printf '[url "%s/%s"]\n\tinsteadOf = https://github.com/%s\n' "$factory" "$path" "$path" >> "$cfg"
+  proxy_has "$m" "$v" && continue
+  rel=${m#github.com/}
+  owner=${rel%%/*}; rest=${rel#*/}
+  repo=${rest%%/*}
+  path="$owner/$repo"
+  sub=""
+  if [ "$rest" != "$repo" ]; then
+    sub=${rest#*/}
+    # Major version suffix (`/v2`, `/v3`, ...) is not a submodule directory tag prefix.
+    case "$sub" in v[0-9]*) sub="" ;; esac
+  fi
+  already=0
+  grep -qF "insteadOf = https://github.com/$path" "$cfg" 2>/dev/null && already=1
+  if anon_ref "$factory/$path.git" "$v" "$sub"; then
+    [ "$already" = 1 ] || printf '[url "%s/%s"]\n\tinsteadOf = https://github.com/%s\n' "$factory" "$path" "$path" >> "$cfg"
     echo "F $m" ; continue
   fi
-  if anon "$origin/$path.git" "refs/tags/$v"; then
+  if anon_ref "$origin/$path.git" "$v" "$sub"; then
     echo "P $m" ; continue
   fi
   if [ -z "${HANZO_DEP_TOKEN:-}" ]; then
     echo "E $m@$v is not on the module proxy and not anonymously readable on the Factory or GitHub, and no dependency credential (HANZO_DEP_TOKEN, KMS GIT_DEP_CLIENT_ID/GIT_DEP_CLIENT_SECRET) is available" ; continue
   fi
-  auth=$(printf 'x-access-token:%s' "$HANZO_DEP_TOKEN" | base64 | tr -d '\n')
-  printf '[url "https://git.hanzo.ai/%s"]\n\tinsteadOf = https://github.com/%s\n[http "https://git.hanzo.ai/%s"]\n\textraheader = Authorization: Basic %s\n' "$path" "$path" "$path" "$auth" >> "$cfg"
+  if [ "$already" != 1 ]; then
+    auth=$(printf 'x-access-token:%s' "$HANZO_DEP_TOKEN" | base64 | tr -d '\n')
+    printf '[url "https://git.hanzo.ai/%s"]\n\tinsteadOf = https://github.com/%s\n[http "https://git.hanzo.ai/%s"]\n\textraheader = Authorization: Basic %s\n' "$path" "$path" "$path" "$auth" >> "$cfg"
+  fi
   echo "R $m"
 done > "${cfg}.routes"
 

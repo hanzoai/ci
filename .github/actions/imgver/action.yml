@@ -16,7 +16,7 @@ description: The semver an image build publishes. We don't ship shas.
 # one universe PINS. Same bin/imgver build.yml runs — one implementation.
 inputs:
   repo:
-    description: Image repository, e.g. ghcr.io/hanzoai/iam
+    description: Image repository, e.g. oci.hanzo.ai/hanzoai/iam
     required: true
   context:
     description: Build context, where the version manifest is looked for first

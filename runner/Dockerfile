@@ -25,8 +25,8 @@ ARG GIT_RUNNER_REV=b3b12e07d73160dd40e41ee0ea2b100f7ff70910
 # ~/.gitconfig or image layers. GIT_TERMINAL_PROMPT=0 fails fast if any private
 # fetch lacks explicit scoped build-secret auth.
 ENV GIT_TERMINAL_PROMPT=0 \
-    GOPROXY=https://proxy.golang.org,direct \
-    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*
+    GOPROXY=https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct \
+    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*
 RUN set -eux; \
     git clone https://github.com/hanzoai/git-runner /src; \
     cd /src; git checkout "$GIT_RUNNER_REV"; \
@@ -40,8 +40,8 @@ FROM golang:1.27.1-bookworm AS spa
 ARG SPA_VERSION=v1.4.13
 ARG SPA_REV=8f3db2ba41793e5f295c3b983d4b9ed839788927
 ENV GIT_TERMINAL_PROMPT=0 \
-    GOPROXY=https://proxy.golang.org,direct \
-    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*
+    GOPROXY=https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct \
+    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*
 RUN set -eux; \
     git clone https://github.com/hanzoai/spa /src; \
     cd /src; git checkout "$SPA_REV"; \
@@ -134,7 +134,9 @@ RUN set -eux; \
     echo "$sum  /tmp/go.tgz" | sha256sum -c -; \
     tar -xzf /tmp/go.tgz -C "$d" --strip-components=1; rm /tmp/go.tgz; \
     touch "$d.complete"; ln -s "$d" /usr/local/go
-ENV PATH=/usr/local/go/bin:$PATH
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOPROXY=https://pkg.hanzo.ai/v1/packages/hanzoai/go|https://proxy.golang.org|direct \
+    GONOSUMDB=github.com/luxfi/*,github.com/zap-proto/*,hanzo.ai/*
 
 # helm, which the universe deploy lanes call. Their install script copies the
 # binary into /usr/local/bin with sudo, which cannot work here; with helm already

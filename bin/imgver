@@ -64,10 +64,26 @@ declared="${declared#v}"
 echo "$declared" | grep -qE "$semver" || declared=""
 
 # ---- published --------------------------------------------------------------
-# The GitHub Packages API, not the registry v2 tags list: an anonymous ghcr pull
-# token can fetch a manifest by name but returns an EMPTY tag list, so a v2 read
-# would silently report "nothing published" and restart the series at 0.
+# oci.hanzo.ai uses the OCI Distribution v2 token + tags/list API.
+# ghcr.io uses the GitHub Packages API (an anonymous ghcr pull token returns an
+# empty tag list, so v2 would silently report "nothing published").
 published="${IMGVER_PUBLISHED:-}"
+if [ -z "$published" ] && [ "${repo#oci.hanzo.ai/}" != "$repo" ]; then
+  org="${repo#oci.hanzo.ai/}"; pkg="${org#*/}"; org="${org%%/*}"
+  oci_tok="${HANZO_OCI_TOKEN:-${REGISTRY_PASSWORD:-${HANZO_API_TOKEN:-}}}"
+  oci_user="${REGISTRY_USER:-token}"
+  targs=()
+  [ -z "$oci_tok" ] || targs=(-u "${oci_user}:${oci_tok}")
+  btok=$(curl -fsSL ${targs[@]+"${targs[@]}"} \
+        "https://oci.hanzo.ai/v2/token?service=container_registry&scope=repository:${org}/${pkg}:pull" 2>/dev/null \
+      | jq -r '.token // .access_token // empty' 2>/dev/null || true)
+  if [ -n "$btok" ]; then
+    published=$(curl -fsSL -H "Authorization: Bearer $btok" \
+          "https://oci.hanzo.ai/v2/${org}/${pkg}/tags/list" 2>/dev/null \
+        | jq -r '.tags[]?' 2>/dev/null \
+        | sed 's/^v//' | grep -E "$semver" | sort -V | tail -1 || true)
+  fi
+fi
 # The token climbs the ladder the registry logins climb: the KMS ghcr token
 # (GHCR_TOKEN, written by the KMS step), the automatic token. A GitHub App
 # installation token is not on it: GitHub's package registry does not take one.

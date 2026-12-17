@@ -79,4 +79,28 @@ if grep -q 'credential.helper=' "$tmp/seen" && grep -qx 'GIT_CONFIG_GLOBAL=/dev/
    && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/seen" && ! grep -qE 'leaky|GIT_ASKPASS|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN' "$tmp/seen"; then
   ok "the probe's git has no credential helper, askpass, ssh agent, token, home or global config"
 else no "probe environment leaks: $(cat "$tmp/seen" 2>/dev/null | grep -E 'ARGS|HOME|leaky|ASKPASS|SSH|GIT_CONFIG')"; fi
+
+# Multi-entry GOPROXY (e.g. local gocache|pkg.hanzo.ai|proxy.golang.org|direct):
+# a miss on the first proxy must still check later proxies instead of treating
+# every proxy module as private.
+: > "$tmp/out.cfg"
+out=$(HANZO_FACTORY_ORIGIN="file://$tmp/factory" HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 \
+  GOPROXY="file://$tmp/empty-proxy|file://$tmp/proxy|direct" bash "$R" "$tmp/go.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
+[ "$rc" = 0 ] && [ "$out" = "GOPRIVATE=github.com/luxfi/anon" ] && ok "multi-entry GOPROXY checks later proxies after a miss on the first" || no "multi-proxy rc=$rc out=$out"
+
+# Pseudo-version on the Factory (e.g. luxfi/* untagged commit): HEAD probe succeeds
+# and routes to the Factory without needing a git tag or dependency token.
+printf 'module x\n\nrequire github.com/luxfi/factoryonly v0.0.0-20260401123456-abcdef123456\n' > "$tmp/pseudo.mod"
+: > "$tmp/out.cfg"
+out=$(run bash "$R" "$tmp/pseudo.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
+[ "$rc" = 0 ] && [ "$out" = "GOPRIVATE=github.com/luxfi/factoryonly" ] && grep -qF "insteadOf = https://github.com/luxfi/factoryonly" "$tmp/out.cfg" \
+  && ok "pseudo-version on the Factory resolves anonymously via HEAD" || no "pseudo-version rc=$rc out=$out err=$(cat "$tmp/err")"
+
+# v2+ module path on the Factory routes the owning 2-segment repository once.
+( cd "$w" && git tag v2.0.0 && git push -q "$tmp/factory/luxfi/factoryonly.git" v2.0.0 )
+printf 'module x\n\nrequire (\n\tgithub.com/luxfi/factoryonly v1.0.0\n\tgithub.com/luxfi/factoryonly/v2 v2.0.0\n)\n' > "$tmp/v2.mod"
+: > "$tmp/out.cfg"
+out=$(run bash "$R" "$tmp/v2.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
+[ "$rc" = 0 ] && [ "$(grep -cF 'insteadOf = https://github.com/luxfi/factoryonly' "$tmp/out.cfg")" = 1 ] \
+  && ok "v2+ module path routes the 2-segment repo once without duplicates" || no "v2 path rc=$rc cfg=$(cat "$tmp/out.cfg") err=$(cat "$tmp/err")"
 exit $fail

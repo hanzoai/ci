@@ -11,7 +11,18 @@ set -uo pipefail
 
 CFG="${CFG:-${RUNNER_TEMP:-/tmp}/gitconfig-dep-read}"
 GOMOD="${GOMOD:-}"
+GOMODS="${GOMODS:-}"
 OWNER="${OWNER:-}"
+
+# Build deduplicated list of go.mod files to inspect (root + any nested modules).
+gomod_list=()
+if [ -n "$GOMODS" ]; then
+  while IFS= read -r gm; do
+    [ -n "$gm" ] && [ -f "$gm" ] && gomod_list+=("$gm")
+  done <<< "$GOMODS"
+elif [ -n "$GOMOD" ] && [ -f "$GOMOD" ]; then
+  gomod_list+=("$GOMOD")
+fi
 
 # The read-only dependency identity (HANZO_DEP_TOKEN, minted from KMS GIT_DEP_CLIENT_ID/_SECRET,
 # or the HANZO_DEP_READ_TOKEN secret). The publish/deploy identity (HANZO_API_TOKEN,
@@ -63,8 +74,11 @@ if [ -z "$apptoken_cmd" ] && [ -n "${CI_HOME:-}" ] && [ -f "$CI_HOME/bin/apptoke
 fi
 
 has_mod_org() {
-  local org=$1
-  [ -n "$GOMOD" ] && [ -f "$GOMOD" ] && grep -q "github[.]com/${org}/" "$GOMOD" 2>/dev/null
+  local org=$1 gm
+  for gm in "${gomod_list[@]}"; do
+    grep -q "github[.]com/${org}/" "$gm" 2>/dev/null && return 0
+  done
+  return 1
 }
 
 write_github_read_scope() {
@@ -103,11 +117,13 @@ for o in $seen; do
   fi
 done
 
-if [ -n "${routeowners# }" ] && [ -n "$GOMOD" ] && [ -f "$GOMOD" ]; then
+if [ -n "${routeowners# }" ] && [ "${#gomod_list[@]}" -gt 0 ]; then
   gomodroute_cmd="${CI_HOME:+$CI_HOME/bin/gomodroute}"
   [ -n "$gomodroute_cmd" ] || gomodroute_cmd="$(dirname "$0")/gomodroute"
   before=$(wc -c < "$CFG" | tr -d ' ')
-  HANZO_NS="${routeowners# }" bash "$gomodroute_cmd" "$GOMOD" "$CFG" >/dev/null || exit 1
+  for gm in "${gomod_list[@]}"; do
+    HANZO_NS="${routeowners# }" bash "$gomodroute_cmd" "$gm" "$CFG" >/dev/null || exit 1
+  done
   [ "$(wc -c < "$CFG" | tr -d ' ')" = "$before" ] || wrote=1
 fi
 

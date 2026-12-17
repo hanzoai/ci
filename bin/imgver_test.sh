@@ -77,6 +77,26 @@ l "none: the automatic token"                    ""  auto auto 4.0.2
 l "a rung that cannot read is not skipped past"  kms auto auto ERROR
 l "an App installation token is not on the ladder"  "" auto ghs_app ERROR
 
+# --- oci.hanzo.ai Distribution v2 tag list -----------------------------------
+cat > "$tmp/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+url=""
+for a in "$@"; do url="$a"; done
+case "$url" in
+  https://oci.hanzo.ai/v2/token*)
+    echo '{"token":"oci-pull-jwt"}' ;;
+  https://oci.hanzo.ai/v2/hanzoai/test/tags/list)
+    for a in "$@"; do [ "$a" = "Authorization: Bearer oci-pull-jwt" ] && { echo '{"name":"hanzoai/test","tags":["sha-1234567","v3.2.4","3.2.5"]}'; exit 0; }; done
+    exit 22 ;;
+  *) exit 22 ;;
+esac
+STUB
+chmod +x "$tmp/bin/curl"
+got=$(PATH="$tmp/bin:$PATH" IMGVER_VERSION= IMGVER_PUBLISHED= HANZO_OCI_TOKEN=oci-tok \
+  bash "$IMGVER" oci.hanzo.ai/hanzoai/test "$tmp" 2>/dev/null) || got=ERROR
+if [ "$got" = "3.2.6" ]; then printf 'ok    %-52s -> %s\n' "oci.hanzo.ai v2 tags/list increments published floor" "$got"
+else printf 'FAIL  %-52s -> %s (want 3.2.6)\n' "oci.hanzo.ai v2 tags/list increments published floor" "$got"; fail=1; fi
+
 echo
 [ $fail -eq 0 ] && echo "imgver: all cases pass" || echo "imgver: FAILURES"
 exit $fail
