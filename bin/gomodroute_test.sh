@@ -10,17 +10,28 @@ ok() { printf 'ok    %s\n' "$1"; }
 no() { printf 'FAIL  %s\n' "$1"; fail=1; }
 mkdir -p "$tmp/proxy/github.com/luxfi/onproxy/@v" "$tmp/gh"
 echo '{}' > "$tmp/proxy/github.com/luxfi/onproxy/@v/v1.0.0.info"
-mkdir -p "$tmp/gh/luxfi"; git init -q --bare "$tmp/gh/luxfi/anon.git"
+mkdir -p "$tmp/gh/luxfi" "$tmp/factory/luxfi"; git init -q --bare "$tmp/gh/luxfi/anon.git"
 w="$tmp/w"; git init -q "$w"; ( cd "$w" && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m x && git tag v1.0.0 && git push -q "$tmp/gh/luxfi/anon.git" HEAD:refs/heads/main v1.0.0 )
 gc="$tmp/gitconfig"
 : > "$gc"
 printf 'module x\n\nrequire (\n\tgithub.com/luxfi/onproxy v1.0.0\n\tgithub.com/luxfi/anon v1.0.0\n)\n' > "$tmp/go.mod"
-run() { HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
+cp -R "$tmp/gh/luxfi/anon.git" "$tmp/factory/luxfi/both.git"; cp -R "$tmp/gh/luxfi/anon.git" "$tmp/gh/luxfi/both.git"; cp -R "$tmp/gh/luxfi/anon.git" "$tmp/factory/luxfi/factoryonly.git"
+run() { HANZO_FACTORY_ORIGIN="file://$tmp/factory" HANZO_GIT_ORIGIN="file://$tmp/gh" GIT_CONFIG_GLOBAL="$gc" GIT_CONFIG_NOSYSTEM=1 GOPROXY="file://$tmp/proxy" "$@"; }
 
 : > "$tmp/out.cfg"
 out=$(run bash "$R" "$tmp/go.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
 [ "$rc" = 0 ] && [ "$out" = "GOPRIVATE=github.com/luxfi/anon" ] && ok "proxy module untouched; anonymous GitHub module direct, no rewrite" || no "anonymous case rc=$rc out=$out"
 [ ! -s "$tmp/out.cfg" ] && ok "no git config written when nothing needs a rewrite" || no "config written"
+
+for m in factoryonly both; do
+  printf 'module x\n\nrequire github.com/luxfi/%s v1.0.0\n' "$m" > "$tmp/f.mod"; : > "$tmp/out.cfg"
+  out=$(HANZO_DEP_TOKEN=s3cr3t-token run bash "$R" "$tmp/f.mod" "$tmp/out.cfg" 2>"$tmp/err"); rc=$?
+  [ "$rc" = 0 ] && [ "$out" = "GOPRIVATE=github.com/luxfi/$m" ] && grep -qF "insteadOf = https://github.com/luxfi/$m" "$tmp/out.cfg" && ! grep -qi extraheader "$tmp/out.cfg" \
+    && ok "module on the Factory ($m) is read there, for that repo only, with no credential" || no "factory route $m rc=$rc out=$out"
+done
+printf 'module x\n\nrequire github.com/luxfi/both v9.9.9\n' > "$tmp/f.mod"; : > "$tmp/out.cfg"
+run bash "$R" "$tmp/f.mod" "$tmp/out.cfg" >/dev/null 2>"$tmp/err"; rc=$?
+[ "$rc" = 1 ] && [ ! -s "$tmp/out.cfg" ] && ok "a tag the Factory lacks writes no rewrite" || no "missing tag rc=$rc"
 
 printf 'module x\n\nrequire github.com/luxfi/hidden v1.0.0\n' > "$tmp/hidden.mod"
 : > "$tmp/out.cfg"
@@ -63,7 +74,7 @@ EOS
 chmod +x "$tmp/shim/git"
 : > "$tmp/out.cfg"
 HOME=/leaky/home GIT_ASKPASS=/leaky/askpass SSH_AUTH_SOCK=/leaky/agent GH_TOKEN=leaky-gh GITHUB_TOKEN=leaky-gh2 PATH="$tmp/shim:$PATH" \
-  HANZO_GIT_ORIGIN="file://$tmp/gh" GOPROXY="file://$tmp/proxy" bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg" >/dev/null 2>&1
+  HANZO_FACTORY_ORIGIN="file://$tmp/factory" HANZO_GIT_ORIGIN="file://$tmp/gh" GOPROXY="file://$tmp/proxy" bash "$R" "$tmp/hidden.mod" "$tmp/out.cfg" >/dev/null 2>&1
 if grep -q 'credential.helper=' "$tmp/seen" && grep -qx 'GIT_CONFIG_GLOBAL=/dev/null' "$tmp/seen" && grep -qx 'GIT_CONFIG_NOSYSTEM=1' "$tmp/seen" \
    && grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/seen" && ! grep -qE 'leaky|GIT_ASKPASS|SSH_AUTH_SOCK|GH_TOKEN|GITHUB_TOKEN' "$tmp/seen"; then
   ok "the probe's git has no credential helper, askpass, ssh agent, token, home or global config"
