@@ -2,6 +2,7 @@ package ci
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,7 +107,67 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer) != nil || answer.AccessToken == "" {
 		return "", errors.New("IAM credential exchange returned no token")
 	}
+	if err := readsOnlyRepositories(answer.AccessToken); err != nil {
+		return "", fmt.Errorf("IAM credential exchange returned a token the forge would read too widely: %w", err)
+	}
 	i.bearer = answer.AccessToken
 	i.until = time.Now().Add(time.Duration(answer.ExpiresIn) * time.Second)
 	return i.bearer, nil
+}
+
+// readsOnlyRepositories refuses a bearer the forge would read as more than this service asked
+// for. The forge gives a token that names no forge scope its default, which writes, so a
+// bearer is held only when it says what it is: its forge scopes are exactly read:repository,
+// it is addressed to the forge, and its owner is a customer organization, never `admin`
+// (the reserved org of a SuperAdmin). The claims are read here, not trusted to the exchange:
+// the signature is the forge's to check, this only decides whether to send the token there.
+// A refusal names the claim and never quotes the token.
+func readsOnlyRepositories(token string) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return errors.New("it is not a JWT")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return errors.New("its claims are not base64url")
+	}
+	var claims struct {
+		Aud   json.RawMessage `json:"aud"`
+		Scope json.RawMessage `json:"scope"`
+		Owner string          `json:"owner"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return errors.New("its claims are not JSON")
+	}
+	var scope string
+	if len(claims.Scope) > 0 && json.Unmarshal(claims.Scope, &scope) != nil {
+		return errors.New("its scope is not a string")
+	}
+	forge := map[string]bool{}
+	for _, word := range strings.Fields(scope) {
+		if word == "all" || word == "public-only" || strings.HasPrefix(word, "read:") || strings.HasPrefix(word, "write:") {
+			forge[word] = true
+		}
+	}
+	if len(forge) != 1 || !forge[forgeScope] {
+		return errors.New("its forge scopes are not exactly " + forgeScope)
+	}
+	var one string
+	var many []string
+	switch {
+	case json.Unmarshal(claims.Aud, &many) == nil:
+	case json.Unmarshal(claims.Aud, &one) == nil:
+		many = []string{one}
+	}
+	addressed := false
+	for _, aud := range many {
+		addressed = addressed || aud == forgeResource
+	}
+	if !addressed {
+		return errors.New("it is not addressed to " + forgeResource)
+	}
+	if owner := strings.TrimSpace(claims.Owner); owner == "" || strings.EqualFold(owner, "admin") {
+		return errors.New("its owner is no customer organization")
+	}
+	return nil
 }
