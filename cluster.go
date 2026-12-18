@@ -55,7 +55,12 @@ func dial(dir, host string) (*cluster, error) {
 		http: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+				TLSClientConfig: &tls.Config{
+					RootCAs:          pool,
+					MinVersion:       tls.VersionTLS13,
+					MaxVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+				},
 			},
 		},
 	}, nil
