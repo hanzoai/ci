@@ -59,10 +59,13 @@ cd.hanzo.ai.
 workloads, nothing else, no stored credential — and reads `hanzo/universe`
 with the read credential the owner of the `hanzo` organization minted for it through IAM
 (`HANZO_IAM_ASSERTION`, a mounted file): no account of its own, so what it reads is that
-organization's and what it used is billed to it. The bearer IAM returns for that credential is
-read before it is held: its forge scopes must be exactly `read:repository`, it must be addressed
-to `hanzo-git`, and its `owner` must be a customer organization, never `admin`. A token that says
-less (the forge reads one that names no forge scope as write) or more is refused and never sent.
+organization's and what it used is billed to it. IAM is `HANZO_IAM_URL`, reached over https and
+nothing else (the service does not start with another address). The bearer IAM returns for that
+credential is read before it is held: its Factory scopes must be exactly `read:repository`, it must
+be addressed to `hanzo-git`, its `azp` must be the client named in `HANZO_IAM_CLIENT` (required),
+and neither its `owner` nor the first of its `orgs`, which is where Factory reads a SuperAdmin
+from, may be `admin`. A token that says less (Factory reads one that names no Factory scope as
+write) or more is refused and never sent.
 In `charts/app/values/hanzo/ci.yaml`:
 
 ```yaml

@@ -247,7 +247,7 @@ func loadConfig() (config, error) {
 	// definition of stale is "we have missed several refreshes", and deriving
 	// it means the two can never be configured into contradiction.
 	c.staleAfter = 4 * c.refresh
-	if err := c.who.mounted(); err != nil {
+	if err := c.who.configured(); err != nil {
 		return c, err
 	}
 	return c, nil

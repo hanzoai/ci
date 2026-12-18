@@ -25,7 +25,7 @@ import (
 // hour. The bearer is kept in memory, renewed shortly before it ends, and never written
 // anywhere. What it reads is that organization's, what it used is billed to it, and it is
 // that person's token: when they leave the organization it stops. With no credential
-// mounted the service starts closed.
+// mounted, no issuer reached over https, or no client named, the service starts closed.
 
 const (
 	bearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -50,10 +50,15 @@ func issuerURL() string {
 	return strings.TrimRight(env("HANZO_IAM_URL", "https://hanzo.ai"), "/")
 }
 
+// clientID is the application the bearer must name as its authorized party (`azp`), which IAM writes
+// and the holder cannot choose: Factory accepts a bearer only from the clients it lists, so this
+// service holds only a bearer from the one it was set up with.
+func clientID() string { return strings.TrimSpace(os.Getenv("HANZO_IAM_CLIENT")) }
+
 // identity renews the bearer on demand. One value serves every poller.
 type identity struct {
-	file, issuer string
-	client       *http.Client
+	file, issuer, azp string
+	client            *http.Client
 
 	mu     sync.Mutex
 	bearer string
@@ -61,14 +66,31 @@ type identity struct {
 }
 
 func newIdentity() *identity {
-	return &identity{file: credentialFile(), issuer: issuerURL(), client: &http.Client{Timeout: 15 * time.Second}}
+	return &identity{file: credentialFile(), issuer: issuerURL(), azp: clientID(), client: &http.Client{Timeout: 15 * time.Second}}
 }
 
-// mounted reports whether the pod carries the credential at all, so a deployment
-// without one fails closed at start instead of at the first read.
-func (i *identity) mounted() error {
+// configured reports whether the pod can sign in at all, so a deployment that cannot fails closed at
+// start instead of at the first read: the credential is mounted, the issuer is reached over https
+// (the credential is sent there, and nothing a network can read or change carries it), and the
+// client its bearer must name is set.
+func (i *identity) configured() error {
 	if _, err := os.Stat(i.file); err != nil {
 		return fmt.Errorf("no credential mounted at %s", i.file)
+	}
+	if err := i.secure(); err != nil {
+		return err
+	}
+	if i.azp == "" {
+		return errors.New("HANZO_IAM_CLIENT is not set: the bearer is held only from the client it names")
+	}
+	return nil
+}
+
+// secure is nil when the issuer is an https address with a host.
+func (i *identity) secure() error {
+	u, err := url.Parse(i.issuer)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return errors.New("HANZO_IAM_URL is not an https address: the credential is not sent over anything else")
 	}
 	return nil
 }
@@ -79,6 +101,9 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	defer i.mu.Unlock()
 	if i.bearer != "" && time.Until(i.until) > renewBefore {
 		return i.bearer, nil
+	}
+	if err := i.secure(); err != nil {
+		return "", err
 	}
 	assertion, err := os.ReadFile(i.file)
 	if err != nil {
@@ -107,7 +132,7 @@ func (i *identity) token(ctx context.Context) (string, error) {
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer) != nil || answer.AccessToken == "" {
 		return "", errors.New("IAM credential exchange returned no token")
 	}
-	if err := readsOnlyRepositories(answer.AccessToken); err != nil {
+	if err := readsOnlyRepositories(answer.AccessToken, i.azp); err != nil {
 		return "", fmt.Errorf("IAM credential exchange returned a token the forge would read too widely: %w", err)
 	}
 	i.bearer = answer.AccessToken
@@ -118,11 +143,13 @@ func (i *identity) token(ctx context.Context) (string, error) {
 // readsOnlyRepositories refuses a bearer the forge would read as more than this service asked
 // for. The forge gives a token that names no forge scope its default, which writes, so a
 // bearer is held only when it says what it is: its forge scopes are exactly read:repository,
-// it is addressed to the forge, and its owner is a customer organization, never `admin`
-// (the reserved org of a SuperAdmin). The claims are read here, not trusted to the exchange:
-// the signature is the forge's to check, this only decides whether to send the token there.
-// A refusal names the claim and never quotes the token.
-func readsOnlyRepositories(token string) error {
+// it is addressed to Factory, it was minted by the client azp names, and it belongs to a
+// customer organization, never `admin` (the reserved org of a SuperAdmin). Factory reads
+// SuperAdmin from the person's own org, the first of `orgs`, so that is the claim refused here
+// as well as `owner`, the org of the application that minted it. The claims are read here, not
+// trusted to the exchange: the signature is Factory's to check, this only decides whether to
+// send the token there. A refusal names the claim and never quotes the token.
+func readsOnlyRepositories(token, azp string) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return errors.New("it is not a JWT")
@@ -135,6 +162,8 @@ func readsOnlyRepositories(token string) error {
 		Aud   json.RawMessage `json:"aud"`
 		Scope json.RawMessage `json:"scope"`
 		Owner string          `json:"owner"`
+		Azp   string          `json:"azp"`
+		Orgs  json.RawMessage `json:"orgs"`
 	}
 	if err := json.Unmarshal(raw, &claims); err != nil {
 		return errors.New("its claims are not JSON")
@@ -166,8 +195,23 @@ func readsOnlyRepositories(token string) error {
 	if !addressed {
 		return errors.New("it is not addressed to " + forgeResource)
 	}
+	if azp == "" || claims.Azp != azp {
+		return errors.New("its authorized party is not the client this service is set up with")
+	}
 	if owner := strings.TrimSpace(claims.Owner); owner == "" || strings.EqualFold(owner, "admin") {
 		return errors.New("its owner is no customer organization")
+	}
+	var orgs []struct {
+		Org string `json:"org"`
+	}
+	if len(claims.Orgs) > 0 && json.Unmarshal(claims.Orgs, &orgs) != nil {
+		return errors.New("its orgs claim is not a list of organizations")
+	}
+	if len(orgs) == 0 || strings.TrimSpace(orgs[0].Org) == "" {
+		return errors.New("its first org names no home organization")
+	}
+	if strings.EqualFold(strings.TrimSpace(orgs[0].Org), "admin") {
+		return errors.New("its first org is the reserved admin organization")
 	}
 	return nil
 }
