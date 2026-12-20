@@ -26,18 +26,18 @@ type SampleOutput struct {
 // SoakConfig configures a continuous stability qualification soak run
 // (defaulting to 24h duration with 60s sampling cadence).
 type SoakConfig struct {
-	Duration      time.Duration
-	Interval      time.Duration
-	MaxSamples    int
-	Profile       string
-	Thresholds    map[string]ThresholdSpec
-	FaultEvery    int
-	FailFast      bool
-	Commit        string
-	ReceiptPath   string
-	MarkdownPath  string
-	Sample        func(ctx context.Context, sampleIdx int) (SampleOutput, error)
-	FaultInject   func(ctx context.Context, sampleIdx int) error
+	Duration     time.Duration
+	Interval     time.Duration
+	MaxSamples   int
+	Profile      string
+	Thresholds   map[string]ThresholdSpec
+	FaultEvery   int
+	FailFast     bool
+	Commit       string
+	ReceiptPath  string
+	MarkdownPath string
+	Sample       func(ctx context.Context, sampleIdx int) (SampleOutput, error)
+	FaultInject  func(ctx context.Context, sampleIdx int) error
 }
 
 // SoakBreach records a single threshold or check violation during a soak run.
@@ -87,25 +87,25 @@ type SoakMetricSummary struct {
 
 // SoakReceipt is the canonical machine-readable hanzo.perf-soak.v1 document.
 type SoakReceipt struct {
-	Schema          string                       `json:"schema"`
-	Profile         string                       `json:"profile"`
-	Commit          string                       `json:"commit,omitempty"`
-	StartedAt       string                       `json:"started_at"`
-	CompletedAt     string                       `json:"completed_at"`
-	TargetDuration  string                       `json:"target_duration"`
-	ActualSeconds   float64                      `json:"actual_seconds"`
-	Interval        string                       `json:"interval"`
-	SamplesTarget   int                          `json:"samples_target,omitempty"`
-	SamplesCollected int                         `json:"samples_collected"`
-	FaultsInjected  int                          `json:"faults_injected"`
-	FaultsFailed    int                          `json:"faults_failed"`
-	BreachCount     int                          `json:"breach_count"`
-	Interrupted     bool                         `json:"interrupted"`
-	Passed          bool                         `json:"passed"`
-	Summary         map[string]SoakMetricSummary `json:"summary"`
-	Breaches        []SoakBreach                 `json:"breaches,omitempty"`
-	FaultEvents     []SoakFaultEvent             `json:"fault_events,omitempty"`
-	Samples         []SoakSample                 `json:"samples"`
+	Schema           string                       `json:"schema"`
+	Profile          string                       `json:"profile"`
+	Commit           string                       `json:"commit,omitempty"`
+	StartedAt        string                       `json:"started_at"`
+	CompletedAt      string                       `json:"completed_at"`
+	TargetDuration   string                       `json:"target_duration"`
+	ActualSeconds    float64                      `json:"actual_seconds"`
+	Interval         string                       `json:"interval"`
+	SamplesTarget    int                          `json:"samples_target,omitempty"`
+	SamplesCollected int                          `json:"samples_collected"`
+	FaultsInjected   int                          `json:"faults_injected"`
+	FaultsFailed     int                          `json:"faults_failed"`
+	BreachCount      int                          `json:"breach_count"`
+	Interrupted      bool                         `json:"interrupted"`
+	Passed           bool                         `json:"passed"`
+	Summary          map[string]SoakMetricSummary `json:"summary"`
+	Breaches         []SoakBreach                 `json:"breaches,omitempty"`
+	FaultEvents      []SoakFaultEvent             `json:"fault_events,omitempty"`
+	Samples          []SoakSample                 `json:"samples"`
 }
 
 // RunSoak executes a continuous stability qualification soak loop, sampling
