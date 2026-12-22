@@ -296,3 +296,212 @@ func TestACredentialIsSentToNoIssuerThatIsNotHTTPS(t *testing.T) {
 		t.Fatalf("an issuer over http was asked %d times", asked.Load())
 	}
 }
+
+// mountWorkloadSA stands a projected Kubernetes ServiceAccount token via HANZO_SA_TOKEN.
+func mountWorkloadSA(t *testing.T) string {
+	t.Helper()
+	t.Setenv("HANZO_IAM_ASSERTION", "")
+	t.Setenv("HANZO_IAM_CLIENT", "")
+	f := filepath.Join(t.TempDir(), "sa-token")
+	if err := os.WriteFile(f, []byte("k8s-sa-jwt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANZO_SA_TOKEN", f)
+	return f
+}
+
+func workloadGrant(t *testing.T, aud any) string {
+	t.Helper()
+	all := map[string]any{"type": "application", "sub": "system:serviceaccount:hanzo:cloud"}
+	if aud != nil {
+		all["aud"] = aud
+	}
+	raw, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding
+	return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(raw) + "." + enc.EncodeToString([]byte("sig"))
+}
+
+func TestDefaultGitBaseIsFactory(t *testing.T) {
+	mountWorkloadSA(t)
+	t.Setenv("CI_GIT_BASE", "")
+	t.Setenv("HANZO_IAM_URL", "http://cloud:8000")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.gitBase != "https://factory.hanzo.ai" {
+		t.Fatalf("default gitBase = %q, want https://factory.hanzo.ai", cfg.gitBase)
+	}
+	if cfg.who.resource != "https://factory.hanzo.ai" {
+		t.Fatalf("default workload resource = %q, want https://factory.hanzo.ai", cfg.who.resource)
+	}
+
+	t.Setenv("CI_GIT_BASE", "https://custom.example.com/prefix/")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig with override: %v", err)
+	}
+	if cfg.gitBase != "https://custom.example.com/prefix" {
+		t.Fatalf("override gitBase = %q", cfg.gitBase)
+	}
+	if cfg.who.resource != "https://custom.example.com" {
+		t.Fatalf("override workload resource = %q, want https://custom.example.com", cfg.who.resource)
+	}
+}
+
+func TestForgeOrigin(t *testing.T) {
+	cases := map[string]string{
+		"https://factory.hanzo.ai":        "https://factory.hanzo.ai",
+		"https://factory.hanzo.ai/":       "https://factory.hanzo.ai",
+		"https://factory.hanzo.ai/v1/api": "https://factory.hanzo.ai",
+		"HTTPS://factory.hanzo.ai:8443/x": "https://factory.hanzo.ai:8443",
+		"http://127.0.0.1:18080/sub":      "http://127.0.0.1:18080",
+		"not-a-url":                       "",
+		"":                                "",
+	}
+	for in, want := range cases {
+		if got := forgeOrigin(in); got != want {
+			t.Errorf("forgeOrigin(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWorkloadSAExchangesWithForgeOriginAndVerifiesAudience(t *testing.T) {
+	var calls atomic.Int32
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/iam/oauth/token" || r.Method != http.MethodPost {
+			t.Errorf("exchange went to %s %s", r.Method, r.URL.Path)
+		}
+		_ = r.ParseForm()
+		if r.Form.Get("grant_type") != bearerGrant || r.Form.Get("assertion") != "k8s-sa-jwt" {
+			t.Errorf("exchange carried grant %q assertion %q", r.Form.Get("grant_type"), r.Form.Get("assertion"))
+		}
+		if r.Form.Get("resource") != "https://factory.hanzo.ai" {
+			t.Errorf("exchange resource = %q, want https://factory.hanzo.ai", r.Form.Get("resource"))
+		}
+		if r.Form.Get("scope") != forgeScope {
+			t.Errorf("exchange scope = %q, want %q", r.Form.Get("scope"), forgeScope)
+		}
+		n := calls.Add(1)
+		aud := any([]string{"https://factory.hanzo.ai"})
+		if n == 2 {
+			aud = "https://factory.hanzo.ai"
+		}
+		w.Write([]byte(`{"access_token":"` + workloadGrant(t, aud) + `","expires_in":3600}`))
+	}))
+	defer iam.Close()
+
+	mountWorkloadSA(t)
+	t.Setenv("CI_GIT_BASE", "")
+	t.Setenv("HANZO_IAM_URL", iam.URL)
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	first, err := cfg.who.token(context.Background())
+	if err != nil {
+		t.Fatalf("first token: %v", err)
+	}
+	if second, err := cfg.who.token(context.Background()); err != nil || second != first {
+		t.Fatalf("token = %q, %v; want cached bearer", second, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("IAM asked %d times, want 1", calls.Load())
+	}
+	cfg.who.until = cfg.who.until.Add(-59 * 60 * 1e9)
+	renewed, err := cfg.who.token(context.Background())
+	if err != nil || renewed == first {
+		t.Fatalf("renewed = %q, %v", renewed, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("IAM asked %d times, want 2", calls.Load())
+	}
+}
+
+func TestWorkloadSARejectsWrongAudienceOrMalformedToken(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+		why   string
+	}{
+		{"legacy hanzo-git aud", workloadGrant(t, []string{"hanzo-git"}), "not addressed to https://factory.hanzo.ai"},
+		{"old git host aud", workloadGrant(t, []string{"https://git.hanzo.ai"}), "not addressed to https://factory.hanzo.ai"},
+		{"missing aud", workloadGrant(t, nil), "not addressed to https://factory.hanzo.ai"},
+		{"opaque token", "opaque-secret-token", "not a JWT"},
+		{"bad base64url", "a.%%%.c", "not base64url"},
+		{"non-json claims", "a." + base64.RawURLEncoding.EncodeToString([]byte("nope")) + ".c", "not JSON"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte(`{"access_token":"` + tc.token + `","expires_in":3600}`))
+			}))
+			defer iam.Close()
+			mountWorkloadSA(t)
+			t.Setenv("CI_GIT_BASE", "https://factory.hanzo.ai")
+			t.Setenv("HANZO_IAM_URL", iam.URL)
+			who := newIdentity()
+			got, err := who.token(context.Background())
+			if err == nil || got != "" || !strings.Contains(err.Error(), tc.why) {
+				t.Fatalf("token = %q, %v; want error containing %q", got, err, tc.why)
+			}
+			if strings.Contains(err.Error(), tc.token) {
+				t.Fatalf("error quoted token: %v", err)
+			}
+			if who.bearer != "" {
+				t.Fatal("refused bearer was cached")
+			}
+		})
+	}
+}
+
+func TestWorkloadSAIssuerURLPolicyAndMissingFile(t *testing.T) {
+	t.Setenv("HANZO_IAM_ASSERTION", "")
+	t.Setenv("HANZO_IAM_CLIENT", "")
+	t.Setenv("HANZO_SA_TOKEN", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("HANZO_IAM_URL", "http://cloud:8000")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "no workload identity mounted") {
+		t.Fatalf("missing SA token err = %v", err)
+	}
+
+	mountWorkloadSA(t)
+	for _, okURL := range []string{
+		"http://cloud:8000",
+		"http://cloud.hanzo.svc:8000",
+		"http://cloud.hanzo.svc.cluster.local:8000",
+		"http://localhost:8000",
+		"http://127.0.0.1:8000",
+		"http://[::1]:8000",
+		"https://hanzo.id",
+	} {
+		t.Setenv("HANZO_IAM_URL", okURL)
+		if _, err := loadConfig(); err != nil {
+			t.Errorf("workload mode should allow %q, got err: %v", okURL, err)
+		}
+	}
+	for _, badURL := range []string{
+		"http://hanzo.ai",
+		"http://example.com:8000",
+		"http://user:pw@cloud:8000",
+		"ftp://cloud:8000",
+		"http://",
+	} {
+		t.Setenv("HANZO_IAM_URL", badURL)
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "https") {
+			t.Errorf("workload mode should reject %q, got err: %v", badURL, err)
+		}
+	}
+}
+
+func TestPersonModeTakesPrecedenceOverWorkloadSAAndStaysStrictHTTPS(t *testing.T) {
+	mountWorkloadSA(t)
+	mountAssertion(t)
+	t.Setenv("HANZO_IAM_URL", "http://cloud:8000")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("person mode with http://cloud:8000 should fail https check, got: %v", err)
+	}
+}

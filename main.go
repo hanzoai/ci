@@ -232,11 +232,18 @@ type config struct {
 	fleetRefresh time.Duration
 }
 
+const defaultGitBase = "https://factory.hanzo.ai"
+
+func gitBaseURL() string {
+	return strings.TrimRight(env("CI_GIT_BASE", defaultGitBase), "/")
+}
+
 func loadConfig() (config, error) {
+	gitBase := gitBaseURL()
 	c := config{
 		listen:    env("CI_LISTEN", ":8080"),
-		gitBase:   strings.TrimRight(env("CI_GIT_BASE", "https://git.hanzo.ai"), "/"),
-		who:       newIdentity(),
+		gitBase:   gitBase,
+		who:       newIdentityFor(gitBase),
 		scanRepos: envInt("CI_SCAN_REPOS", 60),
 		runsPer:   envInt("CI_RUNS_PER_REPO", 8),
 		universe:  env("CI_UNIVERSE", "hanzo/universe"),
