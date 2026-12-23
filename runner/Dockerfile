@@ -20,7 +20,7 @@
 # protocol (POST /v1/runner/{register,declare,task,state,log}), the only one the
 # forge serves since 1.26.58. Gitea's act_runner speaks the one the forge dropped.
 FROM golang:1.27.1-bookworm AS git-runner
-ARG GIT_RUNNER_REV=b3b12e07d73160dd40e41ee0ea2b100f7ff70910
+ARG GIT_RUNNER_REV=65ad201a57d49f23df49f7653f0183ac5b1b474a
 # Build git-runner without baking unauthenticated global insteadOf rewrites into
 # ~/.gitconfig or image layers. GIT_TERMINAL_PROMPT=0 fails fast if any private
 # fetch lacks explicit scoped build-secret auth.

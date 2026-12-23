@@ -1,7 +1,8 @@
 #!/bin/sh
-# The runner for one job. A Hanzo Git job arrives as a registration token; a GitHub
-# job arrives as a just-in-time configuration. Either way the process ends with
-# the job, and the pod with it.
+# The runner for one job. A Hanzo Git job arrives via HANZO_RUNNER_BROKER (the
+# pod broker sidecar holding the owner IAM runner credential) or a legacy
+# registration token; a GitHub job arrives as a just-in-time configuration.
+# Either way the process ends with the job, and the pod with it.
 set -eu
 if [ -n "${RUNNER_JITCONFIG:-}" ]; then
   cd /opt/actions-runner
@@ -23,13 +24,40 @@ if [ -n "${RUNNER_JITCONFIG:-}" ]; then
   wait "$listener"
   exit
 fi
-: "${GIT_RUNNER_URL:?the Hanzo Git URL}" "${GIT_RUNNER_TOKEN:?a registration token}" "${RUNNER_LABELS:?the labels the job asked for}"
-git-runner register --no-interactive --ephemeral \
-  --instance "$GIT_RUNNER_URL" --token "$GIT_RUNNER_TOKEN" \
-  --name "${RUNNER_NAME:-$(hostname)}" --labels "$RUNNER_LABELS"
+if [ -n "${HANZO_RUNNER_BROKER:-}" ]; then
+  url="${GIT_INSTANCE_URL:-${GIT_RUNNER_URL:-}}"
+  labels="${GIT_RUNNER_LABELS:-${RUNNER_LABELS:-}}"
+  name="${GIT_RUNNER_NAME:-${RUNNER_NAME:-$(hostname)}}"
+  : "${url:?the Hanzo Git URL}" "${labels:?the labels the job asked for}"
+  # This runner image is Ubuntu 24.04: when launched for a standard linux-amd64,
+  # ubuntu-24.04, or ubuntu-latest job, advertise all three standard Ubuntu 24.04
+  # labels (without touching specialized build/deploy/arm64/gpu labels).
+  case ",$labels," in
+    *,linux-amd64,*|*,linux-amd64:host,*|*,ubuntu-24.04,*|*,ubuntu-24.04:host,*|*,ubuntu-latest,*|*,ubuntu-latest:host,*)
+      for alias in linux-amd64:host ubuntu-24.04:host ubuntu-latest:host; do
+        base="${alias%:host}"
+        case ",$labels," in
+          *,"$alias",*|*,"$base",*) ;;
+          *) labels="$labels,$alias" ;;
+        esac
+      done
+      ;;
+  esac
+  set -- register --no-interactive --ephemeral \
+    --instance "$url" --name "$name" --labels "$labels"
+  if [ -n "${GIT_RUNNER_OWNER:-}" ]; then
+    set -- "$@" --owner "$GIT_RUNNER_OWNER"
+  fi
+  git-runner "$@"
+else
+  : "${GIT_RUNNER_URL:?the Hanzo Git URL}" "${GIT_RUNNER_TOKEN:?a registration token}" "${RUNNER_LABELS:?the labels the job asked for}"
+  git-runner register --no-interactive --ephemeral \
+    --instance "$GIT_RUNNER_URL" --token "$GIT_RUNNER_TOKEN" \
+    --name "${RUNNER_NAME:-$(hostname)}" --labels "$RUNNER_LABELS"
+fi
 # A job runs as the daemon's children. Ten minutes with none is a runner with
 # nothing left to do: the job it was launched for went to another runner, or its
-# task ended and the forge dropped the ephemeral registration, after which the
+# task ended and Factory dropped the ephemeral registration, after which the
 # daemon asks for work every two seconds as "unregistered runner" until the
 # Job's deadline (one held a slot for 90 minutes on 2026-11-08). Exit instead.
 git-runner daemon --once &
