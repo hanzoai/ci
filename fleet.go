@@ -347,14 +347,70 @@ func (f fleet) errString() string {
 }
 
 type fleetCache struct {
-	mu   sync.RWMutex
-	snap fleet
+	mu          sync.RWMutex
+	snap        fleet
+	bgCtx       context.Context
+	ttl         time.Duration
+	refresher   func(context.Context)
+	inflight    bool
+	lastAttempt time.Time
+}
+
+func (c *fleetCache) attach(ctx context.Context, ttl time.Duration, fn func(context.Context)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bgCtx = ctx
+	c.ttl = ttl
+	c.refresher = fn
 }
 
 func (c *fleetCache) get() fleet {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.snap
+}
+
+func (c *fleetCache) getOrRefresh(reqCtx context.Context) fleet {
+	c.mu.Lock()
+	fn := c.refresher
+	ttl := c.ttl
+	bgCtx := c.bgCtx
+	snap := c.snap
+	if fn == nil || (!snap.FetchedAt.IsZero() && time.Since(snap.FetchedAt) < ttl) {
+		c.mu.Unlock()
+		return snap
+	}
+	if c.inflight || (!c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < ttl) {
+		c.mu.Unlock()
+		return snap
+	}
+	cold := snap.FetchedAt.IsZero()
+	c.inflight = true
+	c.lastAttempt = time.Now()
+	c.mu.Unlock()
+
+	if cold {
+		defer func() {
+			c.mu.Lock()
+			c.inflight = false
+			c.mu.Unlock()
+		}()
+		fn(reqCtx)
+		return c.get()
+	}
+
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			c.inflight = false
+			c.mu.Unlock()
+		}()
+		fn(bgCtx)
+	}()
+	return snap
 }
 
 // put keeps the last good service list when a refresh fails, for the same reason
@@ -424,40 +480,42 @@ func orgsOfServices(services []Pipeline) []string {
 // cadence rather than push cadence, and each cycle costs Hanzo Git a read per
 // service. Nothing about a dashboard justifies loading the server that schedules
 // every build in the fleet harder than the fleet itself does.
-func watch(ctx context.Context, logger *slog.Logger, src *gitSource, cl *cluster, cache *fleetCache, cfg config) {
-	refresh := func() {
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
+func refreshFleetOnce(ctx context.Context, logger *slog.Logger, src *gitSource, cl *cluster, cache *fleetCache, cfg config) {
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 
-		pins, err := src.pins(rctx, cfg.universe)
-		if err != nil {
-			logger.Warn("universe read failed", "err", err)
-			cache.put(fleet{FetchedAt: time.Now().UTC(), Err: err})
-			return
-		}
-		lives, err := cl.running(rctx)
-		if err != nil {
-			logger.Warn("cluster read failed", "err", err)
-			cache.put(fleet{FetchedAt: time.Now().UTC(), Err: err})
-			return
-		}
-
-		want := make([]pin, 0, len(pins))
-		for _, p := range pins {
-			want = append(want, p)
-		}
-		services := assemble(want, lives, src.links(rctx, logger, want))
-		cache.put(fleet{Services: services, FetchedAt: time.Now().UTC()})
-
-		var drifting int
-		for _, s := range services {
-			if !s.current() {
-				drifting++
-			}
-		}
-		logger.Info("fleet refreshed", "services", len(services),
-			"running", len(lives), "drifting", drifting)
+	pins, err := src.pins(rctx, cfg.universe)
+	if err != nil {
+		logger.Warn("universe read failed", "err", err)
+		cache.put(fleet{FetchedAt: time.Now().UTC(), Err: err})
+		return
 	}
+	lives, err := cl.running(rctx)
+	if err != nil {
+		logger.Warn("cluster read failed", "err", err)
+		cache.put(fleet{FetchedAt: time.Now().UTC(), Err: err})
+		return
+	}
+
+	want := make([]pin, 0, len(pins))
+	for _, p := range pins {
+		want = append(want, p)
+	}
+	services := assemble(want, lives, src.links(rctx, logger, want))
+	cache.put(fleet{Services: services, FetchedAt: time.Now().UTC()})
+
+	var drifting int
+	for _, s := range services {
+		if !s.current() {
+			drifting++
+		}
+	}
+	logger.Info("fleet refreshed", "services", len(services),
+		"running", len(lives), "drifting", drifting)
+}
+
+func watch(ctx context.Context, logger *slog.Logger, src *gitSource, cl *cluster, cache *fleetCache, cfg config) {
+	refresh := func() { refreshFleetOnce(ctx, logger, src, cl, cache, cfg) }
 
 	refresh()
 	t := time.NewTicker(cfg.fleetRefresh)
