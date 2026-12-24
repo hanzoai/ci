@@ -67,7 +67,6 @@ func TestZeroBackgroundPollingRefreshesOnDemandOnly(t *testing.T) {
 	}
 	t.Setenv("HANZO_SA_TOKEN", tokFile)
 	t.Setenv("CI_GIT_BASE", srv.URL)
-	t.Setenv("CI_REFRESH_SECONDS", "60")
 
 	cfg, err := loadConfig()
 	if err != nil {

@@ -237,7 +237,13 @@ type config struct {
 
 const (
 	defaultGitBase = "https://factory.hanzo.ai"
+	defaultListen  = ":8080"
+	scanReposLimit = 50
+	runsPerRepo    = 8
 	pollWorkers    = 3
+	universeRepo   = "hanzo/universe"
+	runCacheTTL    = 45 * time.Second
+	fleetCacheTTL  = 300 * time.Second
 )
 
 func gitBaseURL() string {
@@ -247,19 +253,16 @@ func gitBaseURL() string {
 func loadConfig() (config, error) {
 	gitBase := gitBaseURL()
 	c := config{
-		listen:    env("CI_LISTEN", ":8080"),
-		gitBase:   gitBase,
-		who:       newIdentityFor(gitBase),
-		scanRepos: envInt("CI_SCAN_REPOS", 50),
-		runsPer:   envInt("CI_RUNS_PER_REPO", 8),
-		universe:  env("CI_UNIVERSE", "hanzo/universe"),
+		listen:       defaultListen,
+		gitBase:      gitBase,
+		who:          newIdentityFor(gitBase),
+		scanRepos:    scanReposLimit,
+		runsPer:      runsPerRepo,
+		universe:     universeRepo,
+		refresh:      runCacheTTL,
+		fleetRefresh: fleetCacheTTL,
+		staleAfter:   4 * runCacheTTL,
 	}
-	c.refresh = time.Duration(envInt("CI_REFRESH_SECONDS", 45)) * time.Second
-	c.fleetRefresh = time.Duration(envInt("CI_FLEET_SECONDS", 300)) * time.Second
-	// Stale is a multiple of refresh, not its own knob: the only meaningful
-	// definition of stale is "we have missed several refreshes", and deriving
-	// it means the two can never be configured into contradiction.
-	c.staleAfter = 4 * c.refresh
 	if err := c.who.configured(); err != nil {
 		return c, err
 	}
@@ -268,13 +271,6 @@ func loadConfig() (config, error) {
 
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
-func envInt(k string, def int) int {
-	if v, err := strconv.Atoi(os.Getenv(k)); err == nil && v > 0 {
 		return v
 	}
 	return def
