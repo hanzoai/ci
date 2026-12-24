@@ -43,53 +43,42 @@ import (
 	"time"
 )
 
-// Serve builds the dashboard's handler and starts the pollers that feed it.
+// Serve builds the dashboard's handler with lazy singleflight TTL caches for
+// both runs and fleet views.
 //
 // Exported so this surface can be MOUNTED as well as run: hanzoai/cloud carries
 // /v1/deploy behind the gateway's IAM identity, and this is the CI half of that
 // same delivery plane. A package main cannot be mounted by anything, which is
 // why it was the one surface a valid hanzo.id token could not read.
 //
-// The caller owns the lifetime: cancelling ctx stops the pollers. The returned
-// handler is safe to serve immediately — both caches answer "no snapshot yet"
-// rather than blocking, so a mount never waits on an upstream fetch.
+// Zero background polling: idle servers issue 0 upstream Hanzo Git or cluster
+// requests. The first authenticated viewer of /v1/ci/runs or /v1/ci/fleet
+// triggers one singleflight refresh cached for its TTL.
 func Serve(ctx context.Context, logger *slog.Logger, cfg config) http.Handler {
 	src := &gitSource{base: cfg.gitBase, who: cfg.who, http: &http.Client{Timeout: 30 * time.Second}}
 	cache := &runCache{}
 	board := &fleetCache{}
 
-	// Zero background polling by default: idle dashboards cost 0 CPU, 0 Hanzo Git
-	// queries, and 0 DMZ/SQL traffic. When an authenticated viewer actually reads
-	// /v1/ci/runs or /v1/ci/fleet, a singleflight TTL refresher updates the cache
-	// on demand (N concurrent viewers still trigger at most 1 upstream fetch).
 	cache.attach(ctx, cfg.refresh, func(rctx context.Context) {
 		refreshRunsOnce(rctx, logger, src, cache, cfg)
 	})
-	if cfg.fleetEnabled {
-		var (
-			clOnce sync.Once
-			cl     *cluster
-		)
-		getCluster := func() *cluster {
-			clOnce.Do(func() {
-				c, err := dial(serviceAccount, apiHost)
-				if err != nil {
-					logger.Warn("cluster identity", "err", err)
-				}
-				cl = c
-			})
-			return cl
-		}
-		board.attach(ctx, cfg.fleetRefresh, func(rctx context.Context) {
-			refreshFleetOnce(rctx, logger, src, getCluster(), board, cfg)
+	var (
+		clOnce sync.Once
+		cl     *cluster
+	)
+	getCluster := func() *cluster {
+		clOnce.Do(func() {
+			c, err := dial(serviceAccount, apiHost)
+			if err != nil {
+				logger.Warn("cluster identity", "err", err)
+			}
+			cl = c
 		})
-		if cfg.backgroundPoll {
-			go watch(ctx, logger, src, getCluster(), board, cfg)
-		}
+		return cl
 	}
-	if cfg.backgroundPoll {
-		go poll(ctx, logger, src, cache, cfg)
-	}
+	board.attach(ctx, cfg.fleetRefresh, func(rctx context.Context) {
+		refreshFleetOnce(rctx, logger, src, getCluster(), board, cfg)
+	})
 
 	return routes(cfg, cache, board)
 }
@@ -239,24 +228,17 @@ type config struct {
 	staleAfter time.Duration
 	scanRepos  int
 	runsPer    int
-	workers    int
 
 	// universe is the repo holding the declared state of the fleet, and
-	// fleetRefresh is how often the four values are re-read. The fleet interval
-	// is longer than the run interval because these values move on deploy
-	// cadence, not push cadence, and each cycle costs Hanzo Git a read per
-	// service. Hosts that mount only /v1/ci/runs disable the fleet poller via
-	// CI_FLEET_ENABLED=false (or ServeRunsOnlyFromEnv) so they do not issue
-	// unused commits/runs/tags/jobs queries against Hanzo Git.
-	// backgroundPoll opts into legacy background timer loops (CI_BACKGROUND_POLL=true).
-	// Default is false (zero background polling; singleflight on-demand TTL refresh).
-	backgroundPoll bool
-	fleetEnabled   bool
-	universe       string
-	fleetRefresh   time.Duration
+	// fleetRefresh is the TTL for the lazy fleet snapshot.
+	universe     string
+	fleetRefresh time.Duration
 }
 
-const defaultGitBase = "https://factory.hanzo.ai"
+const (
+	defaultGitBase = "https://factory.hanzo.ai"
+	pollWorkers    = 3
+)
 
 func gitBaseURL() string {
 	return strings.TrimRight(env("CI_GIT_BASE", defaultGitBase), "/")
@@ -265,20 +247,14 @@ func gitBaseURL() string {
 func loadConfig() (config, error) {
 	gitBase := gitBaseURL()
 	c := config{
-		listen:         env("CI_LISTEN", ":8080"),
-		gitBase:        gitBase,
-		who:            newIdentityFor(gitBase),
-		scanRepos:      envInt("CI_SCAN_REPOS", 50),
-		runsPer:        envInt("CI_RUNS_PER_REPO", 8),
-		workers:        envInt("CI_POLL_WORKERS", 3),
-		backgroundPoll: envBool("CI_BACKGROUND_POLL", false),
-		fleetEnabled:   envBool("CI_FLEET_ENABLED", true),
-		universe:       env("CI_UNIVERSE", "hanzo/universe"),
+		listen:    env("CI_LISTEN", ":8080"),
+		gitBase:   gitBase,
+		who:       newIdentityFor(gitBase),
+		scanRepos: envInt("CI_SCAN_REPOS", 50),
+		runsPer:   envInt("CI_RUNS_PER_REPO", 8),
+		universe:  env("CI_UNIVERSE", "hanzo/universe"),
 	}
 	c.refresh = time.Duration(envInt("CI_REFRESH_SECONDS", 45)) * time.Second
-	if raw := strings.TrimSpace(os.Getenv("CI_FLEET_SECONDS")); raw == "0" {
-		c.fleetEnabled = false
-	}
 	c.fleetRefresh = time.Duration(envInt("CI_FLEET_SECONDS", 300)) * time.Second
 	// Stale is a multiple of refresh, not its own knob: the only meaningful
 	// definition of stale is "we have missed several refreshes", and deriving
@@ -288,17 +264,6 @@ func loadConfig() (config, error) {
 		return c, err
 	}
 	return c, nil
-}
-
-func envBool(k string, def bool) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
-	case "false", "0", "no", "off":
-		return false
-	case "true", "1", "yes", "on":
-		return true
-	default:
-		return def
-	}
 }
 
 func env(k, def string) string {
@@ -610,10 +575,6 @@ func (g *gitSource) runs(ctx context.Context, fullName string, limit int) ([]Exe
 
 // refreshRunsOnce executes one bounded run-list refresh and stores it in cache.
 func refreshRunsOnce(ctx context.Context, logger *slog.Logger, src *gitSource, cache *runCache, cfg config) bool {
-	workers := cfg.workers
-	if workers <= 0 {
-		workers = 3
-	}
 	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
@@ -634,7 +595,7 @@ func refreshRunsOnce(ctx context.Context, logger *slog.Logger, src *gitSource, c
 		wg   sync.WaitGroup
 	)
 	jobs := make(chan string)
-	for range workers {
+	for range pollWorkers {
 		wg.Go(func() {
 			for name := range jobs {
 				rs, err := src.runs(rctx, name, cfg.runsPer)
@@ -664,31 +625,6 @@ func refreshRunsOnce(ctx context.Context, logger *slog.Logger, src *gitSource, c
 	cache.put(snapshot{Executions: all, Repos: len(names) - len(errs), FetchedAt: time.Now().UTC()})
 	logger.Info("refreshed", "repos", len(names), "withRuns", len(names)-len(errs), "runs", len(all))
 	return true
-}
-
-// poll refreshes the snapshot on an interval when CI_BACKGROUND_POLL=true.
-func poll(ctx context.Context, logger *slog.Logger, src *gitSource, cache *runCache, cfg config) {
-	refresh := func() bool { return refreshRunsOnce(ctx, logger, src, cache, cfg) }
-
-	delay := cfg.refresh
-	if !refresh() {
-		delay = min(cfg.refresh*2, 4*cfg.refresh)
-	}
-	t := time.NewTimer(delay)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if refresh() {
-				delay = cfg.refresh
-			} else {
-				delay = min(delay*2, 4*cfg.refresh)
-			}
-			t.Reset(delay)
-		}
-	}
 }
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -776,17 +712,5 @@ func ServeFromEnv(ctx context.Context, logger *slog.Logger) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
-	return Serve(ctx, logger, cfg), nil
-}
-
-// ServeRunsOnlyFromEnv mounts only the run poller (no fleet watcher). Hosts
-// that expose /v1/ci/runs without /v1/ci/fleet (such as hanzoai/cloud) call
-// this so they do not spend Hanzo Git budget building an unread fleet cache.
-func ServeRunsOnlyFromEnv(ctx context.Context, logger *slog.Logger) (http.Handler, error) {
-	cfg, err := loadConfig()
-	if err != nil {
-		return nil, err
-	}
-	cfg.fleetEnabled = false
 	return Serve(ctx, logger, cfg), nil
 }

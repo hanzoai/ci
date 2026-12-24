@@ -513,19 +513,3 @@ func refreshFleetOnce(ctx context.Context, logger *slog.Logger, src *gitSource, 
 	logger.Info("fleet refreshed", "services", len(services),
 		"running", len(lives), "drifting", drifting)
 }
-
-func watch(ctx context.Context, logger *slog.Logger, src *gitSource, cl *cluster, cache *fleetCache, cfg config) {
-	refresh := func() { refreshFleetOnce(ctx, logger, src, cl, cache, cfg) }
-
-	refresh()
-	t := time.NewTicker(cfg.fleetRefresh)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			refresh()
-		}
-	}
-}
